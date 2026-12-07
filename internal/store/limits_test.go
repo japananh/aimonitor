@@ -87,3 +87,42 @@ func TestLimits_Upsert(t *testing.T) {
 		t.Errorf("upsert should overwrite; got %v want 90", got.FiveHourPct)
 	}
 }
+
+func TestLimits_AbsentWindowRoundTrip(t *testing.T) {
+	s := openTestStore(t)
+	ctx := context.Background()
+	acct, _ := s.CreateAccount(ctx, Account{Label: "bo", KeyringRef: "ref-bo"})
+
+	if err := s.PutLimits(ctx, acct.ID, provider.Limits{
+		SevenDayPct: 55, SevenDayResetAt: time.Now().Add(24 * time.Hour), NoFiveHour: true,
+	}); err != nil {
+		t.Fatalf("PutLimits: %v", err)
+	}
+	got, err := s.GetLimits(ctx, acct.ID)
+	if err != nil {
+		t.Fatalf("GetLimits: %v", err)
+	}
+	if !got.NoFiveHour || got.NoSevenDay || got.SevenDayPct != 55 || !got.FiveHourResetAt.IsZero() {
+		t.Errorf("round-trip wrong: %+v", got)
+	}
+	var pct, reset any
+	if err := s.DB.QueryRowContext(ctx,
+		`SELECT five_hour_pct, five_hour_reset_at FROM oauth_usage WHERE account_id = ?`, acct.ID).Scan(&pct, &reset); err != nil {
+		t.Fatal(err)
+	}
+	if pct != nil || reset != nil {
+		t.Errorf("want NULL pct+reset in the table, got %v / %v", pct, reset)
+	}
+
+	hist, err := s.ListUsageHistory(ctx, acct.ID, time.Now().Add(-time.Hour))
+	if err != nil || len(hist) != 1 || !hist[0].NoFiveHour || hist[0].NoSevenDay {
+		t.Errorf("history should carry the NULL 5h: %+v err=%v", hist, err)
+	}
+
+	// A genuine 0% stays distinct from absent.
+	_ = s.PutLimits(ctx, acct.ID, provider.Limits{FiveHourPct: 0, SevenDayPct: 55})
+	got, _ = s.GetLimits(ctx, acct.ID)
+	if got.NoFiveHour {
+		t.Errorf("real 0%% must not read as absent")
+	}
+}

@@ -207,7 +207,8 @@ struct AccountTableView: View {
                 // over the span we have data for. Conveys "climbing fast?" in one
                 // line without a chart. Aligned under the bars (28pt inset).
                 let hist = model.historyByAccount[acct.id] ?? []
-                if let trend = trendLabel(hist, resetAt: lim.fiveHourResetAt) {
+                // No trend for an account with no 5h window: nothing to trend.
+                if lim.fiveHourPct != nil, let trend = trendLabel(hist, resetAt: lim.fiveHourResetAt) {
                     Text(trend.text)
                         .font(.caption2)
                         .foregroundStyle(trend.color)
@@ -292,7 +293,7 @@ struct AccountTableView: View {
         // every account on every open.
         guard let resetAt else { return ("→ steady", .secondary) }
         let windowStart = resetAt.addingTimeInterval(-5 * 3600)
-        let run = hist.filter { $0.ts >= windowStart }
+        let run = hist.filter { $0.ts >= windowStart && $0.fiveHourPct != nil }
         // Fewer than two in-window samples → no delta to measure. Inactive
         // accounts are polled on demand, so right after a window reset they
         // often have 0–1 points; the account isn't being consumed, so a bare
@@ -303,14 +304,16 @@ struct AccountTableView: View {
         guard let firstP = run.first, let lastP = run.last, run.count >= 2 else {
             return ("→ steady", .secondary)
         }
-        let delta = lastP.fiveHourPct - firstP.fiveHourPct
+        let firstPct = firstP.fiveHourPct ?? 0
+        let lastPct = lastP.fiveHourPct ?? 0
+        let delta = lastPct - firstPct
         let span = humanSpan(lastP.ts.timeIntervalSince(firstP.ts))
         // RISING and FALLING both tint by the current 5h level — same
         // green/amber/red palette + thresholds as the 5h bar — so a trend at a
         // high level reads red/amber even while it's dropping (it's recovering,
         // but still hot); it only goes green once it's actually back in the safe
         // zone. STEADY is muted gray. ±2pp deadband so noise isn't a fake trend.
-        let color = sparkColor(for: lastP.fiveHourPct)
+        let color = sparkColor(for: lastPct)
         if delta >= 2 {
             return (String(format: "↗ +%.0f%% in %@", delta, span), color)
         }
@@ -325,16 +328,18 @@ struct AccountTableView: View {
     // aren't comparable), and the first→latest values plus the window peak.
     private func sparkHelp(_ hist: [UsageSamplePoint], resetAt: Date?) -> String {
         let windowStart = resetAt?.addingTimeInterval(-5 * 3600) ?? .distantPast
-        let run = hist.filter { $0.ts >= windowStart }
+        let run = hist.filter { $0.ts >= windowStart && $0.fiveHourPct != nil }
         guard let firstP = run.first, let lastP = run.last else {
             return "5-hour usage for the current window."
         }
-        let vals = run.map { $0.fiveHourPct }
-        let peak = vals.max() ?? lastP.fiveHourPct
+        let firstPct = firstP.fiveHourPct ?? 0
+        let lastPct = lastP.fiveHourPct ?? 0
+        let vals = run.compactMap { $0.fiveHourPct }
+        let peak = vals.max() ?? lastPct
         let span = humanSpan(lastP.ts.timeIntervalSince(firstP.ts))
         return String(
             format: "This account's 5-hour usage so far in the current window (%@): went from %.0f%% to %.0f%% (highest %.0f%%). It climbs as the 5-hour limit fills and resets to 0 when the window rolls over.",
-            span, firstP.fiveHourPct, lastP.fiveHourPct, peak
+            span, firstPct, lastPct, peak
         )
     }
 

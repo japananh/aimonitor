@@ -98,8 +98,8 @@ func runDoctor(cmd *cobra.Command) error {
 			checks = append(checks, doctorCheck{"usage " + a.Label, false, err.Error()})
 		default:
 			checks = append(checks, doctorCheck{"usage " + a.Label, true,
-				fmt.Sprintf("5h=%.0f%% 7d=%.0f%%, fetched %s ago",
-					lim.FiveHourPct, lim.SevenDayPct,
+				fmt.Sprintf("5h=%s 7d=%s, fetched %s ago",
+					lim.FiveHourText(), lim.SevenDayText(),
 					time.Since(lim.FetchedAt).Truncate(time.Second))})
 		}
 	}

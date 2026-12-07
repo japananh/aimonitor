@@ -462,7 +462,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     }
 
     private func usageLine(window: String, pct: Double?, reset: Date?) -> String {
-        let p = pct.map { String(format: "%.0f%%", $0) } ?? "no data"
+        // nil after a fetch = the account has no such window ("–"), not "no data".
+        let p = pct.map { String(format: "%.0f%%", $0) } ?? (model.status?.limits_fetched_at != nil ? "\u{2013}" : "no data")
         guard let reset, reset.timeIntervalSinceNow > 0 else {
             return "\(window): \(p)"
         }

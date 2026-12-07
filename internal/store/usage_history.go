@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"time"
 )
@@ -16,6 +17,9 @@ type UsageSample struct {
 	Ts          time.Time
 	FiveHourPct float64
 	SevenDayPct float64
+	// NoFiveHour / NoSevenDay store NULL: the window was not reported.
+	NoFiveHour bool
+	NoSevenDay bool
 }
 
 // AppendUsageHistory records one utilization point for accountID and prunes
@@ -33,10 +37,17 @@ func (s *Store) AppendUsageHistory(ctx context.Context, accountID int64, sample 
 	if ts.IsZero() {
 		ts = time.Now()
 	}
+	var five, seven sql.NullFloat64
+	if !sample.NoFiveHour {
+		five = sql.NullFloat64{Float64: sample.FiveHourPct, Valid: true}
+	}
+	if !sample.NoSevenDay {
+		seven = sql.NullFloat64{Float64: sample.SevenDayPct, Valid: true}
+	}
 	if _, err := s.DB.ExecContext(ctx,
 		`INSERT INTO usage_history (account_id, ts, five_hour_pct, seven_day_pct)
 		      VALUES (?, ?, ?, ?)`,
-		accountID, ts.UnixMilli(), sample.FiveHourPct, sample.SevenDayPct,
+		accountID, ts.UnixMilli(), five, seven,
 	); err != nil {
 		return fmt.Errorf("insert usage_history: %w", err)
 	}
@@ -70,14 +81,16 @@ func (s *Store) ListUsageHistory(ctx context.Context, accountID int64, since tim
 	var out []UsageSample
 	for rows.Next() {
 		var tsMs int64
-		var five, seven float64
+		var five, seven sql.NullFloat64
 		if err := rows.Scan(&tsMs, &five, &seven); err != nil {
 			return nil, err
 		}
 		out = append(out, UsageSample{
 			Ts:          time.UnixMilli(tsMs),
-			FiveHourPct: five,
-			SevenDayPct: seven,
+			FiveHourPct: five.Float64,
+			SevenDayPct: seven.Float64,
+			NoFiveHour:  !five.Valid,
+			NoSevenDay:  !seven.Valid,
 		})
 	}
 	return out, rows.Err()

@@ -95,7 +95,7 @@ func runUsageRefreshOne(ctx context.Context, cmd *cobra.Command, s *store.Store,
 	if err != nil {
 		return fmt.Errorf("refresh %q: %w", label, err)
 	}
-	fmt.Fprintf(cmd.OutOrStdout(), "%s 5h %.0f%%  7d %.0f%%\n", label, lim.FiveHourPct, lim.SevenDayPct)
+	fmt.Fprintf(cmd.OutOrStdout(), "%s 5h %s  7d %s\n", label, lim.FiveHourText(), lim.SevenDayText())
 	return nil
 }
 
@@ -103,7 +103,7 @@ func runUsageRefreshOne(ctx context.Context, cmd *cobra.Command, s *store.Store,
 // numbers when there are any.
 func printHeld(cmd *cobra.Command, label string, skip *daemon.RefreshSkippedError) {
 	if skip.HasCached {
-		fmt.Fprintf(cmd.OutOrStdout(), "%-18s 5h %.0f%%  7d %.0f%%  (cached: %v)\n", label, skip.Cached.FiveHourPct, skip.Cached.SevenDayPct, skip)
+		fmt.Fprintf(cmd.OutOrStdout(), "%-18s 5h %s  7d %s  (cached: %v)\n", label, skip.Cached.FiveHourText(), skip.Cached.SevenDayText(), skip)
 		return
 	}
 	fmt.Fprintf(cmd.OutOrStdout(), "%-18s held: %v\n", label, skip)
@@ -156,7 +156,7 @@ func runUsageRefresh(ctx context.Context, cmd *cobra.Command, s *store.Store, p 
 			failed++
 			continue
 		}
-		fmt.Fprintf(cmd.OutOrStdout(), "%-18s 5h %.0f%%  7d %.0f%%\n", acct.Label, lim.FiveHourPct, lim.SevenDayPct)
+		fmt.Fprintf(cmd.OutOrStdout(), "%-18s 5h %s  7d %s\n", acct.Label, lim.FiveHourText(), lim.SevenDayText())
 		refreshed++
 	}
 	if skipped > 0 {

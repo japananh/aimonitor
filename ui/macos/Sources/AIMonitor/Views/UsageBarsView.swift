@@ -26,7 +26,7 @@ struct UsageBars: View {
     }
 
     @ViewBuilder
-    private func bar(label: String, pct: Double, resetAt: Date?) -> some View {
+    private func bar(label: String, pct: Double?, resetAt: Date?) -> some View {
         HStack(spacing: 6) {
             Text(label)
                 .font(.caption.monospaced())
@@ -39,20 +39,24 @@ struct UsageBars: View {
             // colors, so they adapt to the active appearance — including the
             // "inherit from OS" theme, where they match the OS light/dark shade.
             GeometryReader { geo in
-                let frac = CGFloat(min(max(pct, 0), 100) / 100.0)
+                // No fill for an absent window: the empty track plus "–" says
+                // "no limit", not "0% used".
+                let frac = CGFloat(min(max(pct ?? 0, 0), 100) / 100.0)
                 ZStack(alignment: .leading) {
                     Capsule().fill(Color(nsColor: .quaternaryLabelColor))
-                    Capsule()
-                        .fill(color(for: pct))
-                        .frame(width: max(0, geo.size.width * frac))
+                    if let pct {
+                        Capsule()
+                            .fill(color(for: pct))
+                            .frame(width: max(0, geo.size.width * frac))
+                    }
                 }
             }
             .frame(height: 6)
-            Text(String(format: "%.0f%%", pct))
+            Text(pct.map { String(format: "%.0f%%", $0) } ?? "\u{2013}")
                 .font(.caption.monospacedDigit())
                 .frame(width: 34, alignment: .trailing)
                 .foregroundStyle(.primary)
-            Text(resetAt.map { "· \(resetCountdown($0))" } ?? "")
+            Text(pct == nil ? "" : (resetAt.map { "· \(resetCountdown($0))" } ?? ""))
                 .font(.caption2)
                 .foregroundStyle(.secondary)
                 .frame(width: 64, alignment: .leading)

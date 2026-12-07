@@ -1056,3 +1056,41 @@ func TestAutoSwap_NoSwapBackAfterMaxUtilSwitch(t *testing.T) {
 		t.Errorf("must not swap back — no account has a strictly lower maxUtil than be2's 88; got %v", fsw.switched)
 	}
 }
+
+// An account with no 5h window must not read as "0% used = most headroom"
+// when the active account is capped on 5h: it is judged on its worst reported
+// window (7d), and ranked by that.
+func TestAutoSwap_AbsentFiveHourIsNotFreeHeadroom(t *testing.T) {
+	s := openStore(t)
+	ctx := context.Background()
+	active, _ := s.CreateAccount(ctx, store.Account{Label: "active", KeyringRef: "ref-a"})
+	weekly, _ := s.CreateAccount(ctx, store.Account{Label: "weekly-only", KeyringRef: "ref-w"})
+	real5, _ := s.CreateAccount(ctx, store.Account{Label: "real5", KeyringRef: "ref-r"})
+	_ = s.PutLimits(ctx, active.ID, provider.Limits{FiveHourPct: 95, SevenDayPct: 20})
+	_ = s.PutLimits(ctx, weekly.ID, provider.Limits{NoFiveHour: true, SevenDayPct: 80})
+	_ = s.PutLimits(ctx, real5.ID, provider.Limits{FiveHourPct: 30, SevenDayPct: 10})
+
+	a, _, _ := withAutoSwapStubs(t, s)
+	activeLim, _ := s.GetLimits(ctx, active.ID)
+	cand, found, err := a.pickCandidate(ctx, active.ID, activeLim)
+	if err != nil || !found || cand.Label != "real5" {
+		t.Fatalf("want real5 (max 30) over weekly-only (7d 80), got found=%v cand=%+v err=%v", found, cand, err)
+	}
+}
+
+// An absent 5h on the ACTIVE account never arms a swap by itself, and the
+// weekly window still drives it.
+func TestAutoSwap_ActiveWithoutFiveHour(t *testing.T) {
+	lim := provider.Limits{NoFiveHour: true, SevenDayPct: 95}
+	w, pct, _ := bindingWindow(lim, 90, 90)
+	if w != window7d || pct != 95 {
+		t.Errorf("binding = %v %v, want 7-day 95", w, pct)
+	}
+	quiet := provider.Limits{NoFiveHour: true, SevenDayPct: 10}
+	if quiet.MaxUtil() != 10 || windowUtil(quiet, window5h) != 10 {
+		t.Errorf("absent 5h must fall back to 7d: max=%v w5=%v", quiet.MaxUtil(), windowUtil(quiet, window5h))
+	}
+	if windowResetCrossed(provider.Limits{NoFiveHour: true, FiveHourResetAt: time.Now().Add(-time.Hour)}, time.Now()) {
+		t.Errorf("an absent window's stale reset must be ignored")
+	}
+}

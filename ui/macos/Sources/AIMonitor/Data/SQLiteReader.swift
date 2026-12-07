@@ -42,8 +42,9 @@ struct AccountRow: Identifiable, Hashable {
 /// `fetchedAt` is how the UI tells.
 struct LimitsRow: Hashable {
     let accountID: Int64
-    let fiveHourPct: Double
-    let sevenDayPct: Double
+    /// nil = the account has no such window (shown as "–", never 0%).
+    let fiveHourPct: Double?
+    let sevenDayPct: Double?
     let fiveHourResetAt: Date?
     let sevenDayResetAt: Date?
     let fetchedAt: Date
@@ -53,8 +54,8 @@ struct LimitsRow: Hashable {
 /// (the usage_history table), powering the sparkline trend.
 struct UsageSamplePoint: Hashable {
     let ts: Date
-    let fiveHourPct: Double
-    let sevenDayPct: Double
+    let fiveHourPct: Double?
+    let sevenDayPct: Double?
 }
 
 /// TokenBucketRow is one local-time day/hour bucket of per-account token
@@ -255,13 +256,18 @@ final class SQLiteReader {
             return Date(timeIntervalSince1970: TimeInterval(ms) / 1000.0)
         }
 
+        func optDouble(_ col: Int32) -> Double? {
+            if sqlite3_column_type(stmt, col) == SQLITE_NULL { return nil }
+            return sqlite3_column_double(stmt, col)
+        }
+
         var out: [Int64: LimitsRow] = [:]
         while sqlite3_step(stmt) == SQLITE_ROW {
             let acct = sqlite3_column_int64(stmt, 0)
             let row = LimitsRow(
                 accountID: acct,
-                fiveHourPct: sqlite3_column_double(stmt, 1),
-                sevenDayPct: sqlite3_column_double(stmt, 3),
+                fiveHourPct: optDouble(1),
+                sevenDayPct: optDouble(3),
                 fiveHourResetAt: optMsDate(2),
                 sevenDayResetAt: optMsDate(4),
                 fetchedAt: Date(timeIntervalSince1970: TimeInterval(sqlite3_column_int64(stmt, 5)) / 1000.0)
@@ -290,13 +296,18 @@ final class SQLiteReader {
         defer { sqlite3_finalize(stmt) }
         sqlite3_bind_int64(stmt, 1, Int64(since.timeIntervalSince1970 * 1000.0))
 
+        func optDouble(_ col: Int32) -> Double? {
+            if sqlite3_column_type(stmt, col) == SQLITE_NULL { return nil }
+            return sqlite3_column_double(stmt, col)
+        }
+
         var out: [Int64: [UsageSamplePoint]] = [:]
         while sqlite3_step(stmt) == SQLITE_ROW {
             let acct = sqlite3_column_int64(stmt, 0)
             let point = UsageSamplePoint(
                 ts: Date(timeIntervalSince1970: TimeInterval(sqlite3_column_int64(stmt, 1)) / 1000.0),
-                fiveHourPct: sqlite3_column_double(stmt, 2),
-                sevenDayPct: sqlite3_column_double(stmt, 3)
+                fiveHourPct: optDouble(2),
+                sevenDayPct: optDouble(3)
             )
             out[acct, default: []].append(point)
         }
