@@ -63,9 +63,11 @@ func (l Limits) MaxUtil() float64 {
 	return m
 }
 
-// FiveHourText / SevenDayText render a window for humans: "42%", or an en
-// dash when the account has no such window.
+// FiveHourText renders the 5h window for humans: "42%", or an en dash when
+// the account has no 5h window.
 func (l Limits) FiveHourText() string { return pctText(l.FiveHourPct, l.NoFiveHour) }
+
+// SevenDayText renders the 7d window the same way as FiveHourText.
 func (l Limits) SevenDayText() string { return pctText(l.SevenDayPct, l.NoSevenDay) }
 
 func pctText(pct float64, absent bool) string {
