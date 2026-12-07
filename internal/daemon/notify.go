@@ -82,8 +82,12 @@ func (n *ThresholdNotifier) Evaluate(ctx context.Context, activeLabel string) {
 	if n.seen == nil {
 		n.seen = map[notifyKey]notifyState{}
 	}
-	n.evalWindow(acct, window5h, lim.FiveHourPct, lim.FiveHourResetAt, warn, crit)
-	n.evalWindow(acct, window7d, lim.SevenDayPct, lim.SevenDayResetAt, warn, crit)
+	if !lim.NoFiveHour {
+		n.evalWindow(acct, window5h, lim.FiveHourPct, lim.FiveHourResetAt, warn, crit)
+	}
+	if !lim.NoSevenDay {
+		n.evalWindow(acct, window7d, lim.SevenDayPct, lim.SevenDayResetAt, warn, crit)
+	}
 }
 
 // evalWindow updates one window's hysteresis state and notifies on an upward

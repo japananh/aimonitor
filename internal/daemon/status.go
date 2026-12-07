@@ -54,8 +54,11 @@ type Status struct {
 	// published as 0, not dropped — otherwise the widget can't tell 0% from
 	// "no data" and the menu-bar number disappears. The widget gates
 	// "has data" on LimitsFetchedAt instead.
-	FiveHourPct float64 `json:"five_hour_pct"`
-	SevenDayPct float64 `json:"seven_day_pct"`
+	//
+	// A pointer: null when the account has no such window (e.g. no 5-hour
+	// limit), so the widget hides it instead of showing 0%.
+	FiveHourPct *float64 `json:"five_hour_pct"`
+	SevenDayPct *float64 `json:"seven_day_pct"`
 
 	// FiveHourResetAt / SevenDayResetAt mirror the above for the reset
 	// countdowns. Zero when unknown.
@@ -206,8 +209,12 @@ func (p *StatusPublisher) publish(ctx context.Context) {
 		// corresponding fields zero — the widget hides bars without
 		// data, which is the right "no data" state.
 		if l, err := p.Store.GetLimits(ctx, activeAcct.ID); err == nil {
-			st.FiveHourPct = l.FiveHourPct
-			st.SevenDayPct = l.SevenDayPct
+			if !l.NoFiveHour {
+				st.FiveHourPct = &l.FiveHourPct
+			}
+			if !l.NoSevenDay {
+				st.SevenDayPct = &l.SevenDayPct
+			}
 			st.FiveHourResetAt = l.FiveHourResetAt
 			st.SevenDayResetAt = l.SevenDayResetAt
 			st.LimitsFetchedAt = l.FetchedAt

@@ -35,18 +35,19 @@ const usageHTTPTimeout = 10 * time.Second
 
 // usageDTO is the JSON shape returned by /api/oauth/usage. Fields can be
 // missing on a given response (e.g. an account that has never used the
-// 7-day window may omit seven_day); Go's zero-value semantics make that
-// safe to handle in the caller.
+// 7-day window may omit seven_day, and accounts with no 5-hour limit return
+// five_hour null or omit it). A nil window or nil utilization means "not
+// reported", which must not be conflated with a real 0%.
 type usageDTO struct {
-	FiveHour usageWindowDTO `json:"five_hour"`
-	SevenDay usageWindowDTO `json:"seven_day"`
+	FiveHour *usageWindowDTO `json:"five_hour"`
+	SevenDay *usageWindowDTO `json:"seven_day"`
 }
 
 type usageWindowDTO struct {
 	// Utilization is a percentage 0..100. Anthropic emits it as a JSON
 	// number; we deserialize as float64 to preserve the fractional part
 	// the API returns (the rendered bar usually rounds to an integer).
-	Utilization float64 `json:"utilization"`
+	Utilization *float64 `json:"utilization"`
 
 	// ResetsAt is the RFC3339 timestamp at which the window fully resets.
 	// May be empty on accounts that have never consumed the window;
@@ -126,14 +127,19 @@ func (f *UsageFetcher) FetchLimits(ctx context.Context, cred provider.Credential
 		return provider.Limits{}, fmt.Errorf("usage: decode body: %w", err)
 	}
 
-	return provider.Limits{
-		FiveHourPct:     dto.FiveHour.Utilization,
-		FiveHourResetAt: parseResetTime(dto.FiveHour.ResetsAt),
-		SevenDayPct:     dto.SevenDay.Utilization,
-		SevenDayResetAt: parseResetTime(dto.SevenDay.ResetsAt),
-		Source:          "oauth",
-		FetchedAt:       time.Now(),
-	}, nil
+	l := provider.Limits{Source: "oauth", FetchedAt: time.Now()}
+	l.FiveHourPct, l.FiveHourResetAt, l.NoFiveHour = dto.FiveHour.values()
+	l.SevenDayPct, l.SevenDayResetAt, l.NoSevenDay = dto.SevenDay.values()
+	return l, nil
+}
+
+// values unpacks a window; absent is true when the window or its
+// utilization was not reported.
+func (w *usageWindowDTO) values() (pct float64, resetAt time.Time, absent bool) {
+	if w == nil || w.Utilization == nil {
+		return 0, time.Time{}, true
+	}
+	return *w.Utilization, parseResetTime(w.ResetsAt), false
 }
 
 // parseResetTime returns the parsed time or zero. Empty / unparseable

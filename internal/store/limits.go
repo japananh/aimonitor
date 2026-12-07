@@ -28,7 +28,7 @@ func (s *Store) GetLimits(ctx context.Context, accountID int64) (provider.Limits
 
 	var (
 		aid                                   int64
-		fivePct, sevenPct                     float64
+		fivePct, sevenPct                     sql.NullFloat64
 		fiveResetMs, sevenResetMs             sql.NullInt64
 		source                                string
 		fetchedAtMs                           int64
@@ -42,8 +42,10 @@ func (s *Store) GetLimits(ctx context.Context, accountID int64) (provider.Limits
 
 	l := provider.Limits{
 		AccountID:   aid,
-		FiveHourPct: fivePct,
-		SevenDayPct: sevenPct,
+		FiveHourPct: fivePct.Float64,
+		SevenDayPct: sevenPct.Float64,
+		NoFiveHour:  !fivePct.Valid,
+		NoSevenDay:  !sevenPct.Valid,
 		Source:      source,
 		FetchedAt:   time.UnixMilli(fetchedAtMs),
 	}
@@ -69,11 +71,19 @@ func (s *Store) PutLimits(ctx context.Context, accountID int64, l provider.Limit
 		l.Source = "oauth"
 	}
 
+	// An absent window stores NULL pct and NULL reset.
+	var fivePct, sevenPct sql.NullFloat64
+	if !l.NoFiveHour {
+		fivePct = sql.NullFloat64{Float64: l.FiveHourPct, Valid: true}
+	}
+	if !l.NoSevenDay {
+		sevenPct = sql.NullFloat64{Float64: l.SevenDayPct, Valid: true}
+	}
 	var fiveReset, sevenReset sql.NullInt64
-	if !l.FiveHourResetAt.IsZero() {
+	if !l.NoFiveHour && !l.FiveHourResetAt.IsZero() {
 		fiveReset = sql.NullInt64{Int64: l.FiveHourResetAt.UnixMilli(), Valid: true}
 	}
-	if !l.SevenDayResetAt.IsZero() {
+	if !l.NoSevenDay && !l.SevenDayResetAt.IsZero() {
 		sevenReset = sql.NullInt64{Int64: l.SevenDayResetAt.UnixMilli(), Valid: true}
 	}
 
@@ -88,7 +98,7 @@ func (s *Store) PutLimits(ctx context.Context, accountID int64, l provider.Limit
 		      seven_day_reset_at = excluded.seven_day_reset_at,
 		      source             = excluded.source,
 		      fetched_at         = excluded.fetched_at`,
-		accountID, l.FiveHourPct, fiveReset, l.SevenDayPct, sevenReset, l.Source, l.FetchedAt.UnixMilli(),
+		accountID, fivePct, fiveReset, sevenPct, sevenReset, l.Source, l.FetchedAt.UnixMilli(),
 	)
 	if err != nil {
 		return fmt.Errorf("write oauth_usage: %w", err)
@@ -102,6 +112,8 @@ func (s *Store) PutLimits(ctx context.Context, accountID int64, l provider.Limit
 		Ts:          l.FetchedAt,
 		FiveHourPct: l.FiveHourPct,
 		SevenDayPct: l.SevenDayPct,
+		NoFiveHour:  l.NoFiveHour,
+		NoSevenDay:  l.NoSevenDay,
 	})
 	return nil
 }

@@ -3,6 +3,7 @@ package daemon
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 
@@ -90,7 +91,7 @@ func TestPublish_WithLabelAndLimits(t *testing.T) {
 	if st.ActiveLabel != "work" {
 		t.Errorf("ActiveLabel = %q want work", st.ActiveLabel)
 	}
-	if st.FiveHourPct != 42.0 || st.SevenDayPct != 7.0 {
+	if st.FiveHourPct == nil || st.SevenDayPct == nil || *st.FiveHourPct != 42.0 || *st.SevenDayPct != 7.0 {
 		t.Errorf("limits not attached: 5h=%v 7d=%v", st.FiveHourPct, st.SevenDayPct)
 	}
 	if !st.LimitsFetchedAt.Equal(fetched) {
@@ -114,7 +115,7 @@ func TestPublish_LabelButNoLimitsRow(t *testing.T) {
 	if st.ActiveLabel != "fresh" {
 		t.Errorf("ActiveLabel = %q want fresh", st.ActiveLabel)
 	}
-	if st.FiveHourPct != 0 || !st.LimitsFetchedAt.IsZero() {
+	if st.FiveHourPct != nil || !st.LimitsFetchedAt.IsZero() {
 		t.Errorf("expected zero limits for a fresh account, got %+v", st)
 	}
 }
@@ -370,5 +371,30 @@ func TestUnknownActiveEmail_EmptySlotReturnsEmpty(t *testing.T) {
 	p := &fakeProvider{active: provider.Credential{}} // empty live slot
 	if got := UnknownActiveEmail(ctx, s, p, cc); got != "" {
 		t.Errorf("UnknownActiveEmail = %q, want empty for an empty slot", got)
+	}
+}
+
+// TestPublish_AbsentFiveHour: an account with no 5h window publishes
+// five_hour_pct as JSON null, not 0.
+func TestPublish_AbsentFiveHour(t *testing.T) {
+	ctx := context.Background()
+	s := openStore(t)
+	acct, _ := s.CreateAccount(ctx, store.Account{Label: "ultra", KeyringRef: "ref-u"})
+	if err := s.PutLimits(ctx, acct.ID, provider.Limits{
+		SevenDayPct: 30, NoFiveHour: true, FetchedAt: time.Now(),
+	}); err != nil {
+		t.Fatalf("PutLimits: %v", err)
+	}
+	pub, _ := newPublisher(t, s)
+	pub.ActiveLabel = func(context.Context) string { return "ultra" }
+	pub.publish(ctx)
+
+	raw, _ := s.GetSetting(ctx, store.SettingsKeyDaemonStatus)
+	if !strings.Contains(raw, `"five_hour_pct":null`) {
+		t.Errorf("five_hour_pct should be null, got %s", raw)
+	}
+	st := readStatus(ctx, t, s)
+	if st.FiveHourPct != nil || st.SevenDayPct == nil || *st.SevenDayPct != 30 {
+		t.Errorf("5h=%v 7d=%v", st.FiveHourPct, st.SevenDayPct)
 	}
 }

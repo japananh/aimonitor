@@ -289,8 +289,8 @@ const (
 // it and that window's threshold. Callers must already have established
 // that at least one window is at/over its threshold.
 func bindingWindow(lim provider.Limits, threshold5h, threshold7d float64) (windowKind, float64, float64) {
-	over5 := lim.FiveHourPct >= threshold5h
-	over7 := lim.SevenDayPct >= threshold7d
+	over5 := !lim.NoFiveHour && lim.FiveHourPct >= threshold5h
+	over7 := !lim.NoSevenDay && lim.SevenDayPct >= threshold7d
 	if over7 && (!over5 || lim.SevenDayPct-threshold7d >= lim.FiveHourPct-threshold5h) {
 		return window7d, lim.SevenDayPct, threshold7d
 	}
@@ -305,10 +305,10 @@ func bindingWindow(lim provider.Limits, threshold5h, threshold7d float64) (windo
 // means "rolled over since". A zero reset time means the provider didn't
 // report it — we can't reason about it, so it doesn't count as crossed.
 func windowResetCrossed(lim provider.Limits, now time.Time) bool {
-	if !lim.FiveHourResetAt.IsZero() && now.After(lim.FiveHourResetAt) {
+	if !lim.NoFiveHour && !lim.FiveHourResetAt.IsZero() && now.After(lim.FiveHourResetAt) {
 		return true
 	}
-	if !lim.SevenDayResetAt.IsZero() && now.After(lim.SevenDayResetAt) {
+	if !lim.NoSevenDay && !lim.SevenDayResetAt.IsZero() && now.After(lim.SevenDayResetAt) {
 		return true
 	}
 	return false
@@ -336,7 +336,8 @@ func (a *AutoSwapper) shouldRefreshCandidates(ctx context.Context, activeLabel s
 		return false
 	}
 	// Either window over its threshold makes a swap imminent.
-	return lim.FiveHourPct >= threshold5h || lim.SevenDayPct >= threshold7d
+	return (!lim.NoFiveHour && lim.FiveHourPct >= threshold5h) ||
+		(!lim.NoSevenDay && lim.SevenDayPct >= threshold7d)
 }
 
 // refreshStaleCandidates fetches fresh usage for up to maxJITRefresh
@@ -397,7 +398,7 @@ func (a *AutoSwapper) refreshStaleCandidates(ctx context.Context, activeID int64
 func (a *AutoSwapper) fireSwap(ctx context.Context, activeLabel string, activePct float64, binding windowKind, cand candidate) (bool, error) {
 	a.log().Info("auto-swap switching",
 		"account", activeLabel, "pct", activePct, "window", binding,
-		"target", cand.Label, "target_5h", cand.FiveHourPct, "target_7d", cand.SevenDayPct)
+		"target", cand.Label, "target_5h", cand.pctLabel(window5h), "target_7d", cand.pctLabel(window7d))
 	if err := a.Switcher.Switch(ctx, cand.Label); err != nil {
 		return false, fmt.Errorf("auto-swap: switch to %q: %w", cand.Label, err)
 	}
@@ -420,14 +421,45 @@ type candidate struct {
 	Label       string
 	FiveHourPct float64
 	SevenDayPct float64
+	NoFiveHour  bool
+	NoSevenDay  bool
 	LastUsedMs  int64
+}
+
+// pctLabel renders a window's utilization for logs: the number, or "none"
+// for a window the account does not have (never a misleading 0).
+func (c candidate) pctLabel(w windowKind) any {
+	if w == window5h {
+		if c.NoFiveHour {
+			return "none"
+		}
+		return c.FiveHourPct
+	}
+	if c.NoSevenDay {
+		return "none"
+	}
+	return c.SevenDayPct
 }
 
 // maxUtil is an account's worst-window utilization — the window that will
 // hard-block it first. Auto-swap ranks by it: the lowest-maxUtil account has
 // the most usable runway before it caps.
 func maxUtil(lim provider.Limits) float64 {
-	return max(lim.FiveHourPct, lim.SevenDayPct)
+	return lim.MaxUtil()
+}
+
+// windowUtil is lim's utilization on w for comparing against the active
+// account's binding window. A window the account lacks has no cap, so it
+// must not read as "0% used = lots of headroom": fall back to the account's
+// worst reported window, which is what will actually block it.
+func windowUtil(lim provider.Limits, w windowKind) float64 {
+	if w == window7d && !lim.NoSevenDay {
+		return lim.SevenDayPct
+	}
+	if w == window5h && !lim.NoFiveHour {
+		return lim.FiveHourPct
+	}
+	return lim.MaxUtil()
 }
 
 // pickCandidate returns the eligible account with the most overall headroom —
@@ -524,6 +556,8 @@ func (a *AutoSwapper) pickCandidate(ctx context.Context, activeID int64, activeL
 				Label:       acct.Label,
 				FiveHourPct: lim.FiveHourPct,
 				SevenDayPct: lim.SevenDayPct,
+				NoFiveHour:  lim.NoFiveHour,
+				NoSevenDay:  lim.NoSevenDay,
 				LastUsedMs:  acct.LastUsedAt.UnixMilli(),
 			})
 		}
@@ -636,10 +670,7 @@ func (a *AutoSwapper) excludedCandidateWithHeadroom(ctx context.Context, activeI
 		return "", false
 	}
 	now := a.now()
-	activeBindingPct := activeLim.FiveHourPct
-	if binding == window7d {
-		activeBindingPct = activeLim.SevenDayPct
-	}
+	activeBindingPct := windowUtil(activeLim, binding)
 	best, bestPct := "", activeBindingPct // candidate must beat the active to count
 	for _, acct := range accounts {
 		if acct.ID == activeID || !excluded[acct.ID] {
@@ -660,10 +691,7 @@ func (a *AutoSwapper) excludedCandidateWithHeadroom(ctx context.Context, activeI
 		if lim.FiveHourPct >= exhaustedPct || lim.SevenDayPct >= exhaustedPct {
 			continue
 		}
-		p := lim.FiveHourPct
-		if binding == window7d {
-			p = lim.SevenDayPct
-		}
+		p := windowUtil(lim, binding)
 		if p < bestPct {
 			best, bestPct = acct.Label, p
 		}

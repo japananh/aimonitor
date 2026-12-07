@@ -178,3 +178,47 @@ func TestUsageFetcher_ContextCanceled(t *testing.T) {
 		t.Errorf("err = %v, want wrapping context.DeadlineExceeded", err)
 	}
 }
+
+func fetchBody(t *testing.T, body string) provider.Limits {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(body))
+	}))
+	defer srv.Close()
+	f := &UsageFetcher{BaseURL: srv.URL, HTTP: srv.Client()}
+	l, err := f.FetchLimits(context.Background(), provider.Credential{Bytes: []byte(goodToken)})
+	if err != nil {
+		t.Fatalf("FetchLimits: %v", err)
+	}
+	return l
+}
+
+func TestUsageFetcher_FiveHourWindowStates(t *testing.T) {
+	seven := `"seven_day": {"utilization": 40, "resets_at": "2026-06-07T00:00:00Z"}`
+	cases := []struct {
+		name       string
+		body       string
+		wantAbsent bool
+		wantPct    float64
+	}{
+		{"null", `{"five_hour": null, ` + seven + `}`, true, 0},
+		{"absent", `{` + seven + `}`, true, 0},
+		{"null utilization", `{"five_hour": {"utilization": null, "resets_at": null}, ` + seven + `}`, true, 0},
+		{"present", `{"five_hour": {"utilization": 12.5, "resets_at": "2026-05-31T23:59:59Z"}, ` + seven + `}`, false, 12.5},
+		{"present zero", `{"five_hour": {"utilization": 0, "resets_at": null}, ` + seven + `}`, false, 0},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			l := fetchBody(t, c.body)
+			if l.NoFiveHour != c.wantAbsent || l.FiveHourPct != c.wantPct {
+				t.Errorf("NoFiveHour=%v pct=%v, want %v %v", l.NoFiveHour, l.FiveHourPct, c.wantAbsent, c.wantPct)
+			}
+			if c.wantAbsent && !l.FiveHourResetAt.IsZero() {
+				t.Errorf("absent window must have no reset, got %v", l.FiveHourResetAt)
+			}
+			if l.NoSevenDay || l.SevenDayPct != 40 {
+				t.Errorf("seven_day broken: %+v", l)
+			}
+		})
+	}
+}

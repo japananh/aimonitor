@@ -432,6 +432,7 @@ func (u *UsageScheduler) tick(ctx context.Context, minAge time.Duration) error {
 	clearThrottle(ctx, u.Store, acct)
 	markRelogin(ctx, u.Store, acct, nil) // a healthy fetch clears any re-login flag
 	limits.AccountID = acct.ID
+	noteAbsentFiveHour(acct.ID, acct.Label, limits)
 	if err := u.Store.PutLimits(ctx, acct.ID, limits); err != nil {
 		return fmt.Errorf("put limits: %w", err)
 	}
@@ -504,7 +505,7 @@ func (u *UsageScheduler) activePct(ctx context.Context) (float64, bool) {
 	if err != nil {
 		return 0, false
 	}
-	return max(limits.FiveHourPct, limits.SevenDayPct), true
+	return limits.MaxUtil(), true
 }
 
 // jittered returns base ± uniform(-Jitter, +Jitter), clamped to a
