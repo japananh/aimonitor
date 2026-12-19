@@ -1459,6 +1459,34 @@ func (c *Client) clickupListCommentReplies(ctx context.Context, _ *mcp.CallToolR
 	return textResult(map[string]any{"comment_id": in.CommentID, "replies": replies})
 }
 
+// cuReplyCommentIn posts a reply inside an existing comment's thread.
+type cuReplyCommentIn struct {
+	CommentID   string           `json:"comment_id" jsonschema:"parent comment ID to reply under (the top-level comment id from clickup_list_comments)"`
+	Comment     string           `json:"comment,omitempty" jsonschema:"reply text (plain); optional if comment_json or mentions is given"`
+	Mentions    []int            `json:"mentions,omitempty" jsonschema:"ClickUp user IDs to @mention as live tags that notify them; get IDs from clickup_list_members (call it with task_id for a large workspace), or from mentions[] in clickup_list_comments / clickup_list_comment_replies"`
+	CommentJSON []map[string]any `json:"comment_json,omitempty" jsonschema:"optional ClickUp rich-text comment array (segments like {text, attributes} and/or {type:tag, user:{id}}); when set it is sent verbatim and overrides comment/mentions — use for bullet lists, code blocks, bold, etc."`
+}
+
+// clickupReplyComment posts into a comment's thread via POST
+// /comment/{id}/reply, so the reply lands under the parent instead of as a
+// new top-level comment on the task (which is what clickup_add_comment does).
+func (c *Client) clickupReplyComment(ctx context.Context, _ *mcp.CallToolRequest, in cuReplyCommentIn) (*mcp.CallToolResult, any, error) {
+	if in.CommentID == "" {
+		return nil, nil, fmt.Errorf("comment_id is required")
+	}
+	if in.Comment == "" && len(in.Mentions) == 0 && len(in.CommentJSON) == 0 {
+		return nil, nil, fmt.Errorf("nothing to post — provide comment, mentions, or comment_json")
+	}
+	body := commentBody(in.Comment, in.Mentions, in.CommentJSON)
+	var out struct {
+		ID any `json:"id"`
+	}
+	if err := c.clickup(ctx, http.MethodPost, "/comment/"+url.PathEscape(in.CommentID)+"/reply", nil, body, &out); err != nil {
+		return nil, nil, err
+	}
+	return textResult(map[string]any{"comment_id": out.ID, "parent_comment_id": in.CommentID, "status": "posted"})
+}
+
 type cuDeleteCommentIn struct {
 	CommentID string `json:"comment_id" jsonschema:"comment ID (from clickup_list_comments or clickup_add_comment)"`
 }

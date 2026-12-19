@@ -50,3 +50,55 @@ func TestClickupCommentReplies(t *testing.T) {
 		t.Errorf("replies missing/misshaped: %s", body2)
 	}
 }
+
+// clickup_reply_comment must POST into the parent's thread at
+// /comment/{id}/reply (not /task/{id}/comment), carry the same body shape as
+// clickup_add_comment, and return the new reply's id.
+func TestClickupReplyComment(t *testing.T) {
+	var gotMethod, gotPath string
+	var gotBody map[string]any
+	c := cuClient(t, func(w http.ResponseWriter, r *http.Request) {
+		gotMethod, gotPath = r.Method, r.URL.Path
+		gotBody = nil
+		_ = json.NewDecoder(r.Body).Decode(&gotBody)
+		_ = json.NewEncoder(w).Encode(map[string]any{"id": 90001})
+	})
+
+	// Plain text goes out as comment_text.
+	res, _, err := c.clickupReplyComment(context.Background(), nil, cuReplyCommentIn{CommentID: "c1", Comment: "on it"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotMethod != http.MethodPost || gotPath != "/comment/c1/reply" {
+		t.Errorf("hit %s %s, want POST /comment/c1/reply", gotMethod, gotPath)
+	}
+	if gotBody["comment_text"] != "on it" {
+		t.Errorf("body = %v, want comment_text", gotBody)
+	}
+	body := resultJSON(t, res)
+	if !strings.Contains(body, `"comment_id": 90001`) || !strings.Contains(body, `"parent_comment_id": "c1"`) {
+		t.Errorf("result misshaped: %s", body)
+	}
+
+	// Mentions become rich segments with live user tags.
+	if _, _, err := c.clickupReplyComment(context.Background(), nil, cuReplyCommentIn{CommentID: "c1", Comment: "ping", Mentions: []int{42}}); err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := json.Marshal(gotBody["comment"])
+	if !strings.Contains(string(raw), `"type":"tag"`) || !strings.Contains(string(raw), `"id":42`) {
+		t.Errorf("mention not sent as a tag segment: %s", raw)
+	}
+}
+
+// Missing comment_id or an empty reply must fail before any HTTP call.
+func TestClickupReplyCommentValidation(t *testing.T) {
+	c := cuClient(t, func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+	})
+	if _, _, err := c.clickupReplyComment(context.Background(), nil, cuReplyCommentIn{Comment: "x"}); err == nil {
+		t.Error("want an error for missing comment_id")
+	}
+	if _, _, err := c.clickupReplyComment(context.Background(), nil, cuReplyCommentIn{CommentID: "c1"}); err == nil {
+		t.Error("want an error for an empty reply")
+	}
+}

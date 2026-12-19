@@ -204,7 +204,7 @@ func catalog() []toolDef {
 				return c.clickupListCustomItemTypes
 			})},
 		{name: "clickup_add_comment", svc: ServiceClickUp, write: true,
-			desc: "Add a comment to a ClickUp task",
+			desc: "Add a new top-level comment to a ClickUp task. To answer an existing comment in its thread, use clickup_reply_comment",
 			add: addTyped(func(c *Client) mcp.ToolHandlerFor[cuAddCommentIn, any] {
 				return c.clickupAddComment
 			})},
@@ -257,6 +257,11 @@ func catalog() []toolDef {
 			desc: "List the threaded replies to a ClickUp comment (comment_id from clickup_list_comments; use when a comment's reply_count > 0)",
 			add: addTyped(func(c *Client) mcp.ToolHandlerFor[cuCommentRepliesIn, any] {
 				return c.clickupListCommentReplies
+			})},
+		{name: "clickup_reply_comment", svc: ServiceClickUp, write: true,
+			desc: "Reply inside a ClickUp comment's thread (comment_id from clickup_list_comments). Use this, not clickup_add_comment, to answer an existing comment: add_comment always starts a new top-level comment",
+			add: addTyped(func(c *Client) mcp.ToolHandlerFor[cuReplyCommentIn, any] {
+				return c.clickupReplyComment
 			})},
 		{name: "clickup_get_attachment", svc: ServiceClickUp,
 			desc: "Read a ClickUp task attachment's actual content by task_id + attachments[].id (clickup_get_task only returns metadata + an expiring URL). IMAGES (png/jpeg/gif/webp) come back as a viewable image — use this to actually see a screenshot attached to a task; text-like files return their text. For any other binary (PDF, zip) or a full-resolution image, pass save_to=<absolute path> to download it and open it locally",
