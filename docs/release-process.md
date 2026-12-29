@@ -54,7 +54,11 @@ automatically.
 2. (Optional) Smoke-test artifacts without publishing via `gh release
    download <tag> --repo japananh/aimonitor` — confirm the binary is a
    universal Mach-O (`lipo -info`) and `./aimonitor --version` is right.
-3. **Publish.** Only now does `brew install --cask aimonitor` work.
+3. **Publish.** The maintainer's release tooling publishes the draft once
+   automated validation passes: checksums, archive layout compared with the
+   last published release, universal architecture, signature kind,
+   `--version`, Linux ELF architecture, and release notes free of email
+   addresses and tokens. Only then does `brew install --cask aimonitor` work.
 4. Smoke-test the published release on a real machine: `brew upgrade`,
    daemon starts, widget shows usage, a switch works, `doctor` is clean.
 5. Pass → announce. Fail → Rollback.
