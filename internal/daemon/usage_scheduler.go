@@ -142,6 +142,10 @@ type UsageScheduler struct {
 	// only tests lower it, to observe ticks on a millisecond scale.
 	minInterval time.Duration
 
+	// clock is Run's time source; nil means the wall clock. Tests inject a
+	// fake to step through the schedule without sleeping.
+	clock schedClock
+
 	// rand is seeded per-scheduler so tests can substitute a deterministic
 	// source. Default uses the package math/rand/v2 global source.
 	rand *rand.Rand
@@ -165,6 +169,9 @@ func (u *UsageScheduler) defaults() {
 	}
 	if u.Jitter == 0 {
 		u.Jitter = 30 * time.Second
+	}
+	if u.clock == nil {
+		u.clock = realClock{}
 	}
 	if u.rand == nil {
 		u.rand = rand.New(rand.NewPCG(uint64(time.Now().UnixNano()), 0xa1ec0de))
@@ -230,7 +237,7 @@ func (u *UsageScheduler) Run(ctx context.Context) error {
 	// freshly-launched daemon populates the usage bars within seconds
 	// instead of leaving them blank for the first 5 minutes. One request
 	// for the active account at boot is not a meaningful spike.
-	timer := time.NewTimer(u.initialDelay())
+	timer := u.clock.NewTimer(u.initialDelay())
 	defer timer.Stop()
 
 	currentBackoff := u.Baseline
@@ -250,13 +257,13 @@ func (u *UsageScheduler) Run(ctx context.Context) error {
 			// Kick channel never selects, so this case is inert when unwired.)
 			if !timer.Stop() {
 				select {
-				case <-timer.C:
+				case <-timer.C():
 				default:
 				}
 			}
 			timer.Reset(0)
 			kicked = true
-		case <-timer.C:
+		case <-timer.C():
 			trigger := TriggerTimer
 			minAge := timerFloorAge
 			if kicked {
@@ -299,7 +306,7 @@ func (u *UsageScheduler) Run(ctx context.Context) error {
 				// doubling cooldown that survives a success); wait it out.
 				// The fallbacks only run if the store write failed.
 				if errors.As(err, &parked) {
-					next = u.untilInterval(parked.until, time.Now())
+					next = u.untilInterval(parked.until, u.clock.Now())
 					currentBackoff = min(max(next, u.Baseline), u.MaxBackoff)
 					logger.Warn("usage throttled", "status", 429, "retry_after", retryAfterLog(err), "wait", next)
 				} else if ra, ok := claude.ThrottleRetryAfter(err); ok {
@@ -315,13 +322,13 @@ func (u *UsageScheduler) Run(ctx context.Context) error {
 				// Withheld without any network call.
 				switch skip.Reason {
 				case SkipAtLimit:
-					next = u.atLimitInterval(skip.Until, time.Now())
+					next = u.atLimitInterval(skip.Until, u.clock.Now())
 				case SkipRateLimited:
-					next = u.untilInterval(skip.Until, time.Now())
+					next = u.untilInterval(skip.Until, u.clock.Now())
 				case SkipFresh:
 					// Another path fetched moments ago; wake once the snapshot
 					// is old enough, not a whole interval from now.
-					next = max(time.Until(skip.Until), 0) + u.Jitter
+					next = max(skip.Until.Sub(u.clock.Now()), 0) + u.Jitter
 				default:
 					pct, ok := u.activePct(ctx)
 					next = u.successInterval(pct, ok, u.swapPending(), u.swapStuck())
