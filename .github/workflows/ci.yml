@@ -6,19 +6,48 @@ on:
   pull_request:
 
 jobs:
+  # macOS runners are scarce, so macOS jobs run only when a change can affect them.
+  changes:
+    name: detect changes
+    runs-on: ubuntu-22.04
+    outputs:
+      swift: ${{ steps.filter.outputs.swift }}
+      go_macos: ${{ steps.filter.outputs.go_macos }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2 # the PR merge commit and its parents
+      - id: filter
+        shell: bash # adds pipefail, so a failing script is not hidden by tee
+        run: bash .github/scripts/ci-changes.sh "$GITHUB_EVENT_NAME" | tee -a "$GITHUB_OUTPUT"
+
   go:
-    name: go ${{ matrix.go }} on ${{ matrix.os }}
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-22.04, macos-26]
-        go: ["1.25.x"]
+    name: go 1.25.x on ubuntu-22.04
+    runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v6
         with:
-          go-version: ${{ matrix.go }}
+          go-version: "1.25.x"
+          cache: true
+      - name: go vet
+        run: go vet ./...
+      - name: go build
+        run: go build ./...
+      - name: go test
+        run: go test -race -count=1 ./...
+
+  go-macos:
+    name: go 1.25.x on macos-26
+    needs: changes
+    # "!= 'false'" runs the job when detection itself failed.
+    if: ${{ !cancelled() && needs.changes.outputs.go_macos != 'false' }}
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v6
+        with:
+          go-version: "1.25.x"
           cache: true
       - name: go vet
         run: go vet ./...
@@ -46,6 +75,8 @@ jobs:
     # and linking the 26 SDK is what opts standard controls into the
     # Tahoe design at runtime.
     name: swift build (macos-26)
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.swift != 'false' }}
     runs-on: macos-26
     steps:
       - uses: actions/checkout@v7
