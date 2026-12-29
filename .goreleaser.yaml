@@ -229,7 +229,7 @@ homebrew_casks:
     zap:
       trash:
         - ~/Library/LaunchAgents/dev.aimonitor.daemon.plist
-        - ~/Library/Application Support/aimonitor
+        - ~/Library/Application Support/aimonitor  # db + per-account usage-<id>.lock files
         - ~/Library/Logs/aimonitor
         - ~/Library/Caches/aimonitor
         - ~/Library/Preferences/dev.aimonitor.AIMonitor.plist

@@ -70,7 +70,7 @@ cask "aimonitor" do
   # Sweeps every user-visible FILE. Keychain stashes aren't here — a cask
   # can't enumerate them; `aimonitor uninstall --purge` handles those.
   zap trash: [
-    "~/Library/Application Support/aimonitor",
+    "~/Library/Application Support/aimonitor",  # db + per-account usage-<id>.lock files
     "~/Library/Logs/aimonitor",
     "~/Library/Caches/aimonitor",
     "~/Library/Preferences/dev.aimonitor.AIMonitor.plist",

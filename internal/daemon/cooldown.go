@@ -153,7 +153,9 @@ func fetchGate(ctx context.Context, st *store.Store, acct store.Account, now tim
 	if cur.CooldownUntil.After(now) {
 		return skip(SkipRateLimited, cur.CooldownUntil)
 	}
-	if has && minAge > 0 && now.Sub(lim.FetchedAt) < minAge && !windowResetCrossed(lim, now) {
+	// A snapshot stamped in the future (the clock was stepped back) is stale,
+	// not fresh: otherwise it would block fetches until the clock catches up.
+	if age := now.Sub(lim.FetchedAt); has && minAge > 0 && age >= 0 && age < minAge && !windowResetCrossed(lim, now) {
 		return skip(SkipFresh, lim.FetchedAt.Add(minAge))
 	}
 	return nil

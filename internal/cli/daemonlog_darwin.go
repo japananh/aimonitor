@@ -30,18 +30,41 @@ func daemonLogWriter() io.Writer {
 	if fi, err := os.Stderr.Stat(); err == nil && fi.Mode()&os.ModeCharDevice != 0 {
 		return nil
 	}
-	home, err := os.UserHomeDir()
-	if err != nil {
+	path, ok := daemonLogPath()
+	if !ok {
 		return nil
 	}
-	path := filepath.Join(home, "Library", "Logs", "aimonitor", "aimonitor.daemon.log")
 	// The daemon's slog handler (installed by daemon.SetLogWriter) timestamps
 	// each line itself, so this writer just needs to rotate/cap the bytes.
-	return &lumberjack.Logger{
+	return &reopeningWriter{w: &lumberjack.Logger{
 		Filename:   path,
 		MaxSize:    5, // megabytes before rotating
 		MaxBackups: 2, // keep 2 old files
 		MaxAge:     30,
 		Compress:   true,
+	}}
+}
+
+func daemonLogPath() (string, bool) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", false
 	}
+	return filepath.Join(home, "Library", "Logs", "aimonitor", "aimonitor.daemon.log"), true
+}
+
+// cliLogWriter returns the writer CLI commands use for daemon-package logs:
+// a plain appender on the daemon's log file, never lumberjack, so only the
+// daemon ever rotates it. In a terminal the lines still echo to stderr.
+// Returns nil if the home dir can't be resolved.
+func cliLogWriter() io.Writer {
+	path, ok := daemonLogPath()
+	if !ok {
+		return nil
+	}
+	var echo io.Writer
+	if fi, err := os.Stderr.Stat(); err == nil && fi.Mode()&os.ModeCharDevice != 0 {
+		echo = os.Stderr
+	}
+	return newAppendWriter(path, echo)
 }

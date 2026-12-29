@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -15,6 +16,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/japananh/aimonitor/internal/config"
+	"github.com/japananh/aimonitor/internal/daemon"
 	"github.com/japananh/aimonitor/internal/install"
 	"github.com/japananh/aimonitor/internal/provider/claude"
 	"github.com/japananh/aimonitor/internal/store"
@@ -84,38 +86,12 @@ func runUninstall(cmd *cobra.Command, purge, yes bool) error {
 		}
 	}
 
-	// Step 2: drop every aimonitor stash from the keyring. We need
-	// the account list before we drop the DB, so order matters.
 	dbPath, err := store.DefaultPath()
 	if err != nil {
 		return fmt.Errorf("resolve DB path: %w", err)
 	}
-	if _, statErr := os.Stat(dbPath); statErr == nil {
-		s, err := store.Open(dbPath)
-		if err != nil {
-			return fmt.Errorf("open store: %w", err)
-		}
-		accounts, err := s.ListAccounts(ctx)
-		_ = s.Close()
-		if err != nil {
-			fmt.Fprintf(errOut, "warning: list accounts: %v\n", err)
-		}
-		for _, a := range accounts {
-			if err := claude.DeleteStash(ctx, a.KeyringRef); err != nil {
-				fmt.Fprintf(errOut, "warning: delete stash %q: %v\n", a.Label, err)
-			}
-		}
-		fmt.Fprintf(out, "removed %d keyring stash entries\n", len(accounts))
-
-		// Step 3: drop the DB + WAL/SHM sidecars.
-		for _, p := range []string{dbPath, dbPath + "-wal", dbPath + "-shm"} {
-			if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
-				fmt.Fprintf(errOut, "warning: remove %s: %v\n", p, err)
-			}
-		}
-		fmt.Fprintln(out, "SQLite database removed")
-	} else {
-		fmt.Fprintln(out, "no database to remove")
+	if err := purgeStore(ctx, dbPath, out, errOut); err != nil {
+		return err
 	}
 
 	// Step 4: drop the config YAML. Leave the parent directory alone
@@ -143,6 +119,53 @@ func runUninstall(cmd *cobra.Command, purge, yes bool) error {
 
 	fmt.Fprintln(out, "Done. Claude Code-credentials keyring slot left untouched.")
 	return nil
+}
+
+// purgeStore drops the keyring stashes, the database and its sidecars, and
+// the usage locks. Split from runUninstall so tests can run it without the
+// launchctl and process-kill steps.
+func purgeStore(ctx context.Context, dbPath string, out, errOut io.Writer) error {
+	// Drop every aimonitor stash from the keyring. We need
+	// the account list before we drop the DB, so order matters.
+	if _, statErr := os.Stat(dbPath); statErr == nil {
+		s, err := store.Open(dbPath)
+		if err != nil {
+			return fmt.Errorf("open store: %w", err)
+		}
+		accounts, err := s.ListAccounts(ctx)
+		_ = s.Close()
+		if err != nil {
+			fmt.Fprintf(errOut, "warning: list accounts: %v\n", err)
+		}
+		for _, a := range accounts {
+			if err := claude.DeleteStash(ctx, a.KeyringRef); err != nil {
+				fmt.Fprintf(errOut, "warning: delete stash %q: %v\n", a.Label, err)
+			}
+		}
+		fmt.Fprintf(out, "removed %d keyring stash entries\n", len(accounts))
+
+		// Step 3: drop the DB + WAL/SHM sidecars.
+		for _, p := range []string{dbPath, dbPath + "-wal", dbPath + "-shm"} {
+			if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
+				fmt.Fprintf(errOut, "warning: remove %s: %v\n", p, err)
+			}
+		}
+		fmt.Fprintln(out, "SQLite database removed")
+	} else {
+		fmt.Fprintln(out, "no database to remove")
+	}
+	removeUsageLocks(dbPath, errOut)
+	return nil
+}
+
+// removeUsageLocks deletes the per-account usage fetch locks that sit beside
+// the database. The data dir itself is left alone, like the config dir.
+func removeUsageLocks(dbPath string, errOut io.Writer) {
+	for _, p := range daemon.UsageLockPaths(dbPath) {
+		if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
+			fmt.Fprintf(errOut, "warning: remove %s: %v\n", p, err)
+		}
+	}
 }
 
 // purgeExtraPaths lists the stray files/dirs aimonitor creates outside
