@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/japananh/aimonitor/internal/daemon"
 	"github.com/japananh/aimonitor/internal/provider"
 	"github.com/japananh/aimonitor/internal/provider/claude"
 	"github.com/japananh/aimonitor/internal/store"
@@ -78,6 +79,11 @@ func runRemove(ctx context.Context, cmd *cobra.Command, s *store.Store, p provid
 	}
 	if err := s.DeleteAccount(ctx, acct.ID); err != nil {
 		return fmt.Errorf("delete account row for %q: %w", label, err)
+	}
+
+	// The account is already gone; a stray lock file must not fail the command.
+	if err := daemon.RemoveUsageLock(s, acct.ID); err != nil {
+		fmt.Fprintf(cmd.ErrOrStderr(), "warning: remove usage lock for %q: %v\n", label, err)
 	}
 
 	fmt.Fprintf(cmd.OutOrStdout(), "Removed %q.\n", label)

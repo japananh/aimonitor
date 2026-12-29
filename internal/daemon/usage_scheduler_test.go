@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -330,11 +331,12 @@ func TestUsageScheduler_SuccessInterval(t *testing.T) {
 	}
 }
 
-// runSchedulerFor runs Run for d and returns how many times ResolveActive was
-// called, i.e. how many ticks fired.
+// runSchedulerFor runs Run for d of fake time and returns how many times
+// ResolveActive was called, i.e. how many ticks fired.
 func runSchedulerFor(t *testing.T, st *store.Store, resolveErr error, d time.Duration) int {
 	t.Helper()
-	calls := 0
+	var calls atomic.Int32
+	clk := newFakeClock()
 	u := &UsageScheduler{
 		Store:       st,
 		Provider:    &fakeProvider{},
@@ -343,15 +345,25 @@ func runSchedulerFor(t *testing.T, st *store.Store, resolveErr error, d time.Dur
 		MaxBackoff:  40 * time.Millisecond,
 		Jitter:      time.Millisecond,
 		minInterval: time.Millisecond,
+		clock:       clk,
 		ResolveActive: func(context.Context) (store.Account, bool, error) {
-			calls++
+			calls.Add(1)
 			return store.Account{}, false, resolveErr
 		},
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), d)
-	defer cancel()
-	_ = u.Run(ctx)
-	return calls
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { _ = u.Run(ctx); close(done) }()
+	defer func() { cancel(); <-done }()
+
+	clk.waitArmed(t) // the boot timer
+	const step = 5 * time.Millisecond
+	for elapsed := time.Duration(0); elapsed < d; elapsed += step {
+		if clk.Advance(step) > 0 {
+			clk.waitArmed(t) // the tick ran and rearmed
+		}
+	}
+	return int(calls.Load())
 }
 
 // A keychain that cannot be read made no API request, so it must not feed the

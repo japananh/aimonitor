@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -73,6 +74,19 @@ func usageLockPath(st *store.Store, accountID int64) (path string, ok bool) {
 func UsageLockPaths(dbPath string) []string {
 	paths, _ := filepath.Glob(filepath.Join(filepath.Dir(dbPath), usageLockPrefix+"*"+usageLockSuffix))
 	return paths
+}
+
+// RemoveUsageLock deletes acct's usage lock file, for `aimonitor remove`. A
+// missing file (never fetched, or an in-memory store) is not an error.
+func RemoveUsageLock(st *store.Store, accountID int64) error {
+	path, ok := usageLockPath(st, accountID)
+	if !ok {
+		return nil
+	}
+	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
 }
 
 // acquireUsageLock waits for acct's usage lock until ctx ends or
