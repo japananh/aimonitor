@@ -1,8 +1,8 @@
 name: release
 
 # Triggered by a pushed tag like `v1.0.0-beta.1`. goreleaser handles
-# cross-compilation, the universal Mac binary, the GitHub release, and
-# the Homebrew tap update in a single step.
+# cross-compilation, the universal Mac binary and the draft GitHub release;
+# publish-cask.yml updates the Homebrew tap once that draft is published.
 on:
   push:
     tags:
@@ -61,8 +61,4 @@ jobs:
           # which ranks v1.0.1-beta.5 above v1.0.1 — so tagging a final on
           # the same commit as its last beta rebuilt the beta.
           GORELEASER_CURRENT_TAG: ${{ github.ref_name }}
-          # Default to the workflow's job token for the release upload,
-          # and use a personal-access token with `repo` scope for the
-          # cross-repo push to japananh/homebrew-tap.
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}

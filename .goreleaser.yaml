@@ -5,7 +5,7 @@
 #   - aimonitor_<version>_linux_amd64.tar.gz        (CLI)
 #   - aimonitor_<version>_linux_arm64.tar.gz        (CLI)
 #   - A GitHub Release on japananh/aimonitor with the above attached
-#   - A pushed update to japananh/homebrew-tap with the cask formula
+#   - dist/homebrew/Casks/aimonitor.rb, attached to the release
 #
 # We intentionally do NOT notarize the macOS binary in v1 — that's a
 # v1.1 deliverable. Users do the right-click → Open dance on first
@@ -122,20 +122,18 @@ changelog:
       - "^test:"
       - Merge pull request
 
-# Publish the Homebrew Cask to japananh/homebrew-tap on every tagged
-# release. The token must have `repo` scope and be available as the
-# HOMEBREW_TAP_TOKEN secret on the aimonitor repo's release workflow.
+# Generate the Homebrew Cask, but leave the push to japananh/homebrew-tap to
+# .github/workflows/publish-cask.yml: a draft's assets return 404, so the tap
+# must not point at them before the release is published.
 homebrew_casks:
   - name: aimonitor
-    # auto = skip the cask push on prereleases (and snapshots), so a -beta/-rc
-    # tag never updates the stable cask in the tap — `brew upgrade` users stay
-    # on the last full release. Stable tags still publish the cask.
-    skip_upload: "auto"
+    # publish-cask.yml also skips prereleases, so a -beta/-rc tag never
+    # updates the stable cask.
+    skip_upload: true
     repository:
       owner: japananh
       name: homebrew-tap
       branch: main
-      token: "{{ .Env.HOMEBREW_TAP_TOKEN }}"
     homepage: https://github.com/japananh/aimonitor
     description: Local-first CLI + macOS menu bar widget for managing multiple Claude OAuth accounts
     license: MIT
@@ -243,3 +241,6 @@ release:
   github:
     owner: japananh
     name: aimonitor
+  # publish-cask.yml downloads the cask from the release.
+  extra_files:
+    - glob: ./dist/homebrew/Casks/aimonitor.rb

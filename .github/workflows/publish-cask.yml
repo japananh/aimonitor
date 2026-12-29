@@ -1,0 +1,39 @@
+name: publish-cask
+
+# Runs on publish, not on tag: a draft's assets return 404, so `brew install`
+# would fail against a cask that points at them.
+on:
+  release:
+    types: [published]
+
+concurrency:
+  group: publish-cask
+
+permissions:
+  contents: read
+
+jobs:
+  cask:
+    # A prerelease must not reach `brew upgrade` users through the stable cask.
+    if: ${{ !github.event.release.prerelease && !contains(github.event.release.tag_name, '-') }}
+    runs-on: ubuntu-22.04
+    env:
+      TAG: ${{ github.event.release.tag_name }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/checkout@v7
+        with:
+          repository: japananh/homebrew-tap
+          ref: main
+          # The job token cannot push to another repository.
+          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          path: tap
+
+      - name: Download the cask goreleaser built
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern aimonitor.rb --dir "$RUNNER_TEMP"
+
+      - name: Push the cask to the tap
+        run: bash .github/scripts/push-cask.sh "$RUNNER_TEMP/aimonitor.rb" tap "$TAG"
