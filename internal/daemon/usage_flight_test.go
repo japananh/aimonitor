@@ -540,7 +540,10 @@ func TestUsageScheduler_RunWakesAfterFreshSkip(t *testing.T) {
 	SetLogWriter(buf)
 	t.Cleanup(func() { SetLogWriter(nil) })
 	env := newFlightEnv(t)
+	clk := newFakeClock()
+	usageClock = clk.Now
 	u := env.scheduler()
+	u.clock = clk
 	u.Baseline = 2 * time.Second // first tick at 2s; timer floor 1.9s
 	u.SpeedupInterval = time.Second
 	u.Jitter = 100 * time.Millisecond
@@ -550,25 +553,30 @@ func TestUsageScheduler_RunWakesAfterFreshSkip(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
-	start := time.Now()
 	go func() { _ = u.Run(ctx); close(done) }()
 	defer func() { cancel(); <-done }()
+	clk.waitArmed(t) // the boot timer
 
 	// A foreign refresh at 0.5s: 1.5s old at the first tick, 0.4s short of the floor.
-	time.Sleep(500 * time.Millisecond)
-	env.putSnapshot(t, time.Now())
+	clk.Advance(500 * time.Millisecond)
+	env.putSnapshot(t, clk.Now())
 
-	time.Sleep(time.Until(start.Add(2200 * time.Millisecond)))
+	clk.Advance(1500 * time.Millisecond) // the boot tick, at 2s
+	clk.waitArmed(t)
 	if !strings.Contains(buf.String(), "outcome=skip-fresh") {
 		t.Fatalf("first tick did not skip as fresh:\n%s", buf.String())
 	}
 	if afterFetch.Load() != 1 || env.calls.Load() != 0 {
 		t.Fatalf("after the skip: AfterFetch=%d calls=%d, want 1 and 0", afterFetch.Load(), env.calls.Load())
 	}
-	// A whole interval would put the next tick at about 4s; the wake is at about 2.5s.
-	time.Sleep(time.Until(start.Add(3300 * time.Millisecond)))
+	// A whole interval would be about 2s out; the wake is 0.4s to 0.6s out.
+	if rem := clk.remaining(); rem > time.Second {
+		t.Fatalf("next tick is %v out, want the short wake after the snapshot comes of age", rem)
+	}
+	clk.Advance(clk.remaining())
+	clk.waitArmed(t)
 	if got := env.calls.Load(); got != 1 {
-		t.Fatalf("HTTP calls at 3.3s = %d, want 1 (woke when the snapshot came of age)", got)
+		t.Fatalf("HTTP calls after the wake = %d, want 1 (woke when the snapshot came of age)", got)
 	}
 }
 
@@ -589,18 +597,20 @@ func TestUsageScheduler_RunLockTimeoutKeepsBackoff(t *testing.T) {
 	usageFlightWait = 50 * time.Millisecond
 	t.Cleanup(func() { usageFlightWait = old })
 
+	clk := newFakeClock()
 	u := env.scheduler()
+	u.clock = clk
 	u.Baseline = 200 * time.Millisecond
 	u.Jitter = 10 * time.Millisecond
+	u.minInterval = time.Millisecond // keep the 1s clamp from hiding the backoff
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() { _ = u.Run(ctx); close(done) }()
 	defer func() { cancel(); <-done }()
 
-	deadline := time.Now().Add(5 * time.Second)
-	for !strings.Contains(buf.String(), "still in progress elsewhere") && time.Now().Before(deadline) {
-		time.Sleep(20 * time.Millisecond)
-	}
+	clk.waitArmed(t) // the boot timer
+	clk.Advance(u.Baseline)
+	clk.waitArmed(t) // the tick timed out on the held lock and rearmed
 	out := buf.String()
 	if !strings.Contains(out, "retry_in=30s") {
 		t.Fatalf("no lock-timeout retry line:\n%s", out)
@@ -610,5 +620,22 @@ func TestUsageScheduler_RunLockTimeoutKeepsBackoff(t *testing.T) {
 	}
 	if got := env.calls.Load(); got != 0 {
 		t.Fatalf("HTTP calls = %d, want 0", got)
+	}
+	if rem := clk.remaining(); (rem - keychainRetryInterval).Abs() > u.Jitter {
+		t.Fatalf("next wake is %v out, want %v", rem, keychainRetryInterval)
+	}
+
+	// The kept backoff only shows on the next API error: one doubling of Baseline.
+	if err := held.Release(); err != nil {
+		t.Fatal(err)
+	}
+	env.status.Store(http.StatusInternalServerError)
+	clk.Advance(clk.remaining())
+	clk.waitArmed(t)
+	if got := env.calls.Load(); got != 1 {
+		t.Fatalf("HTTP calls after the retry = %d, want 1", got)
+	}
+	if rem := clk.remaining(); (rem - 2*u.Baseline).Abs() > u.Jitter {
+		t.Fatalf("backoff after the next API error is %v, want %v", rem, 2*u.Baseline)
 	}
 }
