@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"testing"
 	"time"
 
 	"github.com/japananh/aimonitor/internal/provider"
@@ -747,6 +748,11 @@ func notifyMacOS(title, body string) {
 	if runtime.GOOS != "darwin" {
 		return
 	}
+	// Structural guard: any test binary that reaches here (including ones
+	// without a TestMain stub, such as internal/cli) must not post a banner.
+	if testing.Testing() {
+		return
+	}
 	// osascript args are passed as a single -e script. Both fields are
 	// our own constant-ish strings (account labels / percentages), but
 	// quote-escape defensively so a label with a double quote can't
@@ -755,7 +761,8 @@ func notifyMacOS(title, body string) {
 	_ = runOsascript(script)
 }
 
-// runOsascript is a var so TestMain can stub it; every banner funnels here.
+// runOsascript is a var so tests can stub it. Covers the Go side only; the
+// Swift app posts its own banners.
 var runOsascript = func(script string) error {
 	return exec.Command("osascript", "-e", script).Run()
 }
