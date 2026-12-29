@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -413,14 +414,44 @@ func TestUsageFlight_ErrorLineRedactsIdentity(t *testing.T) {
 	}
 }
 
-// An email that is not the account's own (an upstream message) is masked too.
+// redactIdentity masks the quoted label and whole email-shaped tokens, and
+// leaves everything else alone. Labels and emails here are fabricated.
 func TestRedactIdentity(t *testing.T) {
-	acct := store.Account{Label: "work", Email: "me@example.com"}
-	got := redactIdentity(acct, `read stash for "work": denied for other@example.org; me@example.com`)
-	for _, leak := range []string{"work", "other@", "example.org", "me@example.com"} {
-		if strings.Contains(got, leak) {
-			t.Errorf("redacted text still has %q: %s", leak, got)
-		}
+	cases := []struct {
+		name  string
+		acct  store.Account
+		msg   string
+		want  string
+		leaks []string
+	}{
+		{"quoted label and emails", store.Account{Label: "work", Email: "me@example.com"},
+			`read stash for "work": denied for other@example.org; me@example.com`,
+			`read stash for "<account>": denied for <email>; <email>`, []string{"work", "example"}},
+		{"numeric label keeps status codes", store.Account{Label: "2"},
+			`unexpected status 502 after 2 attempts for "2"`,
+			`unexpected status 502 after 2 attempts for "<account>"`, nil},
+		{"word label keeps longer words", store.Account{Label: "work"},
+			`network unreachable for "work"`, `network unreachable for "<account>"`, nil},
+		{"label inside an email leaves no tail", store.Account{Label: "jane"},
+			`denied for jane@janecorp.dev`, `denied for <email>`, []string{"janecorp", "dev"}},
+		{"domain-word label inside an email", store.Account{Label: "janecorp"},
+			`denied for jane@janecorp.dev`, `denied for <email>`, []string{"jane", "dev"}},
+		{"label with quotes", store.Account{Label: `my "main"`},
+			fmt.Sprintf("read stash for %q: denied", `my "main"`),
+			`read stash for "<account>": denied`, []string{"main"}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got := redactIdentity(c.acct, c.msg)
+			if got != c.want {
+				t.Errorf("got  %s\nwant %s", got, c.want)
+			}
+			for _, l := range c.leaks {
+				if strings.Contains(got, l) {
+					t.Errorf("still has %q: %s", l, got)
+				}
+			}
+		})
 	}
 }
 

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -150,15 +151,16 @@ func skipOutcome(skip *RefreshSkippedError) string {
 
 var emailRe = regexp.MustCompile(`[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}`)
 
-// redactIdentity masks the account's label and email, and anything shaped like
-// an email, in an error text: the error strings wrap the label.
+// redactIdentity masks email-shaped tokens and the account label in the form
+// the error sites embed it (%q). A bare-substring replace would mangle
+// unrelated text ("status 502" for label "2") and leak the rest of an email
+// that contains the label, so emails go first and only the quoted label goes.
 func redactIdentity(acct store.Account, msg string) string {
-	for _, id := range []string{acct.Label, acct.Email} {
-		if id != "" {
-			msg = strings.ReplaceAll(msg, id, "<account>")
-		}
+	msg = emailRe.ReplaceAllString(msg, "<email>")
+	if acct.Label != "" {
+		msg = strings.ReplaceAll(msg, strconv.Quote(acct.Label), `"<account>"`)
 	}
-	return emailRe.ReplaceAllString(msg, "<email>")
+	return msg
 }
 
 // logUsageAttempt writes the per-attempt line. Account ids only, never labels

@@ -4,7 +4,30 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sync"
 )
+
+// reopeningWriter closes w after every write. lumberjack opens a file it
+// creates itself without O_APPEND, so after a rotation its descriptor keeps
+// its own offset and overwrites whatever the CLI appended at the end. Closing
+// makes the next write reopen the existing file with O_APPEND, which keeps
+// rotation and CLI lines intact. The daemon logs a few lines a minute, so the
+// reopen cost is irrelevant.
+type reopeningWriter struct {
+	mu sync.Mutex
+	w  interface {
+		io.Writer
+		io.Closer
+	}
+}
+
+func (r *reopeningWriter) Write(p []byte) (int, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	n, err := r.w.Write(p)
+	_ = r.w.Close()
+	return n, err
+}
 
 // appendWriter appends each Write to a log file the daemon owns and rotates.
 //

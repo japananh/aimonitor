@@ -3,6 +3,7 @@ package cli
 import (
 	"bytes"
 	"compress/gzip"
+	"context"
 	"fmt"
 	"io"
 	"os"
@@ -42,21 +43,42 @@ func readAll(t *testing.T, dir string) string {
 	return b.String()
 }
 
+// waitCompressed blocks until lumberjack's background gzip has replaced every
+// rotated backup, so readAll never sees a half-written archive.
+func waitCompressed(t *testing.T, dir, live string) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pending := false
+		for _, e := range entries {
+			if e.Name() != live && !strings.HasSuffix(e.Name(), ".gz") {
+				pending = true
+			}
+		}
+		if !pending {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("backups were not compressed in time")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
 // The daemon owns the log and rotates it with lumberjack. CLI processes append
 // through appendWriter and never rotate: with both writing past the size cap,
-// every daemon line must survive. (Two lumberjack writers on one file lose the
-// daemon's lines: the CLI's rotation moves the file out from under the
-// daemon's open descriptor.)
-//
-// CLI lines are not asserted: lumberjack opens a file it creates itself
-// without O_APPEND, so after a daemon rotation its next lines overwrite
-// whatever the CLI appended at the end. That costs a CLI line, never a daemon
-// line.
+// every daemon line and every CLI line must survive. Two lumberjack writers on
+// one file lose the daemon's lines (the CLI's rotation moves the file out from
+// under the daemon's descriptor). A bare lumberjack daemon loses the CLI's
+// lines after a rotation (it reopens without O_APPEND), hence reopeningWriter.
 func TestAppendWriter_DaemonRotationLosesNoLine(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "aimonitor.daemon.log")
-	daemonW := &lumberjack.Logger{Filename: path, MaxSize: 1, MaxBackups: 10, Compress: true} // 1 MB, as the daemon
-	t.Cleanup(func() { _ = daemonW.Close() })
+	daemonW := &reopeningWriter{w: &lumberjack.Logger{Filename: path, MaxSize: 1, MaxBackups: 10, Compress: true}} // 1 MB, as the daemon
 
 	pad := strings.Repeat("x", 200)
 	const lines = 12000 // ~2.5 MB from the daemon alone: at least two rotations
@@ -72,11 +94,14 @@ func TestAppendWriter_DaemonRotationLosesNoLine(t *testing.T) {
 		}
 	}
 
-	time.Sleep(500 * time.Millisecond) // lumberjack compresses backups in the background
+	waitCompressed(t, dir, "aimonitor.daemon.log")
 	all := readAll(t, dir)
 	for i := range lines {
 		if !strings.Contains(all, fmt.Sprintf("daemon %05d ", i)) {
 			t.Fatalf("daemon line %d is gone", i)
+		}
+		if i%50 == 0 && !strings.Contains(all, fmt.Sprintf("cli %05d ", i)) {
+			t.Fatalf("cli line %d is gone", i)
 		}
 	}
 	entries, _ := os.ReadDir(dir)
@@ -162,5 +187,22 @@ func TestRemoveUsageLocks(t *testing.T) {
 	}
 	if errOut.Len() != 0 {
 		t.Fatalf("warnings: %s", errOut.String())
+	}
+}
+
+// The purge must take the usage locks with it, not just the database.
+func TestPurgeStore_RemovesUsageLocks(t *testing.T) {
+	_, dbPath := e2eEnv(t)
+	dir := filepath.Dir(dbPath)
+	lock := filepath.Join(dir, "usage-7.lock")
+	if err := os.WriteFile(lock, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var out, errOut bytes.Buffer
+	if err := purgeStore(context.Background(), dbPath, &out, &errOut); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(lock); !os.IsNotExist(err) {
+		t.Fatalf("usage lock survived the purge: %v", err)
 	}
 }

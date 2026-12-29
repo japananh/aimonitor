@@ -36,13 +36,13 @@ func daemonLogWriter() io.Writer {
 	}
 	// The daemon's slog handler (installed by daemon.SetLogWriter) timestamps
 	// each line itself, so this writer just needs to rotate/cap the bytes.
-	return &lumberjack.Logger{
+	return &reopeningWriter{w: &lumberjack.Logger{
 		Filename:   path,
 		MaxSize:    5, // megabytes before rotating
 		MaxBackups: 2, // keep 2 old files
 		MaxAge:     30,
 		Compress:   true,
-	}
+	}}
 }
 
 func daemonLogPath() (string, bool) {
