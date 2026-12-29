@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -313,6 +315,41 @@ func TestRemove_DeletesRowAndStash(t *testing.T) {
 	// Stash gone.
 	if _, err := claude.RetrieveStash(context.Background(), acct.KeyringRef); err == nil {
 		t.Errorf("stash should be gone after remove")
+	}
+}
+
+// TestRemove_DeletesOnlyThatAccountsUsageLock: remove drops the account's
+// usage-<id>.lock beside the database and leaves other accounts' locks; a
+// missing lock is not an error.
+func TestRemove_DeletesOnlyThatAccountsUsageLock(t *testing.T) {
+	ring, dbPath := e2eEnv(t)
+	gone := seedAccount(t, dbPath, store.Account{Label: "gone"}, validBlob("sk-gone"))
+	kept := seedAccount(t, dbPath, store.Account{Label: "kept"}, validBlob("sk-kept"))
+	if err := ring.Set(claude.ClaudeCodeService, claude.KeychainUserForTest, validBlob("sk-other")); err != nil {
+		t.Fatalf("seed live slot: %v", err)
+	}
+	dir := filepath.Dir(dbPath)
+	goneLock := filepath.Join(dir, fmt.Sprintf("usage-%d.lock", gone.ID))
+	keptLock := filepath.Join(dir, fmt.Sprintf("usage-%d.lock", kept.ID))
+	for _, p := range []string{goneLock, keptLock} {
+		if err := os.WriteFile(p, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if out, err := runCLI(t, "", "remove", "gone", "--yes"); err != nil {
+		t.Fatalf("remove: %v (output: %q)", err, out)
+	}
+	if _, err := os.Stat(goneLock); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("removed account's lock still exists (stat err = %v)", err)
+	}
+	if _, err := os.Stat(keptLock); err != nil {
+		t.Errorf("another account's lock was touched: %v", err)
+	}
+
+	// No lock file at all: still succeeds.
+	if out, err := runCLI(t, "", "remove", "kept", "--yes"); err != nil || strings.Contains(out, "warning") {
+		t.Fatalf("remove without a lock file: %v (output: %q)", err, out)
 	}
 }
 
