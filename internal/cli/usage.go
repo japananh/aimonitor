@@ -50,6 +50,11 @@ last stored numbers are shown instead. Only the rate-limited case fails a
 single-label refresh.`,
 		Args: cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			// Log fetch attempts to the daemon's log file (not the terminal) so
+			// manual and popover refreshes show up beside the scheduler's.
+			if w := daemonLogWriter(); w != nil {
+				daemon.SetLogWriter(w)
+			}
 			return withRuntime(cmd.Context(), func(ctx context.Context, s *store.Store, p provider.Provider) error {
 				if len(args) == 1 {
 					return runUsageRefreshOne(ctx, cmd, s, p, args[0])
@@ -73,6 +78,7 @@ func runUsageRefreshOne(ctx context.Context, cmd *cobra.Command, s *store.Store,
 		return err
 	}
 
+	ctx = daemon.WithUsageTrigger(ctx, daemon.TriggerCLI)
 	cc, _ := claudeconfig.New()
 	active, found, _ := daemon.ResolveActiveAccount(ctx, s, p, cc)
 	isActive := found && active.ID == acct.ID
@@ -118,6 +124,12 @@ func runUsageRefresh(ctx context.Context, cmd *cobra.Command, s *store.Store, p 
 		fmt.Fprintln(cmd.OutOrStdout(), "No accounts to refresh.")
 		return nil
 	}
+
+	trigger := daemon.TriggerCLI
+	if inactiveOnly {
+		trigger = daemon.TriggerPopover // the app's popover-open refresh
+	}
+	ctx = daemon.WithUsageTrigger(ctx, trigger)
 
 	// Identify the active account so it can be refreshed through the safe
 	// live-refresh path (which keeps its stash in sync with the live slot)

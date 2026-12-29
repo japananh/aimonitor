@@ -44,6 +44,13 @@ const keychainRetryInterval = 30 * time.Second
 //     doubles the next interval. A buggy build cannot accidentally
 //     hammer the API; the worst case is one fetch per hour.
 //
+//   - **One fetch in flight per account, across processes.** Every fetch
+//     path (this scheduler, CLI refreshes, auto-swap) goes through
+//     withUsageFlight: a per-account file lock, with the gate re-checked
+//     under it. A timer tick also skips an account whose snapshot is younger
+//     than the cadence's shortest gap (timerFloor), so a manual refresh
+//     moments earlier is not repeated.
+//
 // Token-auth outcomes are handled without ever permanently halting:
 //   - **401 triggers a refresh, not a halt.** An expired access token is
 //     refreshed in place via the account's refresh token (under the switch
@@ -250,15 +257,17 @@ func (u *UsageScheduler) Run(ctx context.Context) error {
 			timer.Reset(0)
 			kicked = true
 		case <-timer.C:
-			var minAge time.Duration
+			trigger := TriggerTimer
+			minAge := timerFloorAge
 			if kicked {
+				trigger = TriggerKick
 				minAge = u.SpeedupInterval
 				if u.swapStuck() {
 					minAge = u.Baseline
 				}
 				kicked = false
 			}
-			err := u.tick(ctx, minAge)
+			err := u.tick(ctx, minAge, trigger)
 			var skip *RefreshSkippedError
 			var parked *parkedError
 			// Every switch case below assigns next (the default via
@@ -309,6 +318,10 @@ func (u *UsageScheduler) Run(ctx context.Context) error {
 					next = u.atLimitInterval(skip.Until, time.Now())
 				case SkipRateLimited:
 					next = u.untilInterval(skip.Until, time.Now())
+				case SkipFresh:
+					// Another path fetched moments ago; wake once the snapshot
+					// is old enough, not a whole interval from now.
+					next = max(time.Until(skip.Until), 0) + u.Jitter
 				default:
 					pct, ok := u.activePct(ctx)
 					next = u.successInterval(pct, ok, u.swapPending(), u.swapStuck())
@@ -340,6 +353,18 @@ func (u *UsageScheduler) Run(ctx context.Context) error {
 	}
 }
 
+// timerFloorAge asks tick to use the timer floor for the account it resolves.
+const timerFloorAge time.Duration = -1
+
+// timerFloor is the youngest snapshot a timer tick will replace: the
+// shortest gap the current cadence can schedule (interval minus jitter). A
+// snapshot fresher than that came from another path (manual refresh, CLI,
+// another process), and re-fetching it would be a back-to-back duplicate.
+func (u *UsageScheduler) timerFloor(ctx context.Context, acct store.Account) time.Duration {
+	pct, ok := u.accountPct(ctx, acct)
+	return max(u.successInterval(pct, ok, u.swapPending(), u.swapStuck())-u.Jitter, 0)
+}
+
 // parkedError is a 429 after which the account was parked until `until`.
 type parkedError struct {
 	until time.Time
@@ -357,13 +382,13 @@ func retryAfterLog(err error) any {
 }
 
 // tickOnce runs one timer-driven fetch cycle (no freshness floor).
-func (u *UsageScheduler) tickOnce(ctx context.Context) error { return u.tick(ctx, 0) }
+func (u *UsageScheduler) tickOnce(ctx context.Context) error { return u.tick(ctx, 0, TriggerTimer) }
 
 // tick runs one fetch cycle. Returns nil on success, *RefreshSkippedError
 // when the gate withheld the fetch, the underlying error otherwise. Resolves
 // the active account, checks the gate, reads its credential, fetches limits,
 // persists.
-func (u *UsageScheduler) tick(ctx context.Context, minAge time.Duration) error {
+func (u *UsageScheduler) tick(ctx context.Context, minAge time.Duration, trigger string) error {
 	resolve := u.ResolveActive
 	if resolve == nil {
 		resolve = u.activeAccount
@@ -378,27 +403,52 @@ func (u *UsageScheduler) tick(ctx context.Context, minAge time.Duration) error {
 		return nil
 	}
 
-	// Gate before the token refresh too: a parked or at-limit account costs
-	// no request at all.
-	if skip := fetchGate(ctx, u.Store, acct, time.Now(), minAge); skip != nil {
+	if minAge == timerFloorAge {
+		minAge = u.timerFloor(ctx, acct)
+	}
+
+	// The gate, credential read and fetch run as one single-flight per account
+	// (withUsageFlight), so a parked, at-limit or just-fetched account costs no
+	// token refresh or request, and no other process fetches alongside.
+	_, err = withUsageFlight(WithUsageTrigger(ctx, trigger), u.Store, acct, minAge, func() (provider.Limits, error) {
+		return u.fetchActive(ctx, acct)
+	})
+	var skip *RefreshSkippedError
+	switch {
+	case errors.As(err, &skip):
 		if skip.Reason == SkipAtLimit && u.AfterFetch != nil {
 			// The active account can't recover before its reset, but another
 			// one might (its own window resets); let auto-swap look.
 			u.AfterFetch(ctx, acct.Label)
 		}
 		return skip
+	case errors.Is(err, errNoLiveCredential):
+		return nil
+	case err != nil:
+		return err
 	}
+	if u.AfterFetch != nil {
+		// Run synchronously inside the tick — auto-swap should fire before the
+		// next interval is scheduled so the next tick can see the new active
+		// account. Outside the flight: it may refresh other accounts and switch.
+		u.AfterFetch(ctx, acct.Label)
+	}
+	return nil
+}
 
+// fetchActive reads acct's live credential, fetches its limits (one forced
+// token refresh and retry on a 401) and persists them. Runs inside the flight.
+func (u *UsageScheduler) fetchActive(ctx context.Context, acct store.Account) (provider.Limits, error) {
 	cred, err := u.liveCredential(ctx, acct, false)
 	if err != nil {
 		markRelogin(ctx, u.Store, acct, err)
-		return fmt.Errorf("active credential: %w", err)
+		return provider.Limits{}, fmt.Errorf("active credential: %w", err)
 	}
 	// Closure form so the deferred zero covers whatever cred points at when
-	// tickOnce returns, including a credential swapped in by the 401 retry.
+	// fetchActive returns, including a credential swapped in by the 401 retry.
 	defer func() { cred.Zero() }()
 	if len(cred.Bytes) == 0 {
-		return nil
+		return provider.Limits{}, errNoLiveCredential
 	}
 
 	limits, err := u.Fetcher.FetchLimits(ctx, cred)
@@ -410,12 +460,12 @@ func (u *UsageScheduler) tick(ctx context.Context, minAge time.Duration) error {
 		fresh, rerr := u.RefreshActive(ctx, acct, true)
 		if rerr != nil {
 			markRelogin(ctx, u.Store, acct, rerr)
-			return rerr
+			return provider.Limits{}, rerr
 		}
 		cred.Zero()
 		cred = fresh
 		if len(cred.Bytes) == 0 {
-			return nil
+			return provider.Limits{}, errNoLiveCredential
 		}
 		limits, err = u.Fetcher.FetchLimits(ctx, cred)
 	}
@@ -423,26 +473,19 @@ func (u *UsageScheduler) tick(ctx context.Context, minAge time.Duration) error {
 		// Park the active account too: the CLI/popover refresh paths must see
 		// the throttle, and the streak must outlive the next success.
 		if until, ok := recordThrottle(ctx, u.Store, acct, err); ok {
-			return &parkedError{until: until, err: err}
+			return provider.Limits{}, &parkedError{until: until, err: err}
 		}
-		return err
+		return provider.Limits{}, err
 	}
 	// Clear any cooldown the account carried as a candidate before it became
 	// active — a successful active fetch proves it's serving requests again.
 	clearThrottle(ctx, u.Store, acct)
 	markRelogin(ctx, u.Store, acct, nil) // a healthy fetch clears any re-login flag
 	limits.AccountID = acct.ID
-	noteAbsentFiveHour(acct.ID, acct.Label, limits)
 	if err := u.Store.PutLimits(ctx, acct.ID, limits); err != nil {
-		return fmt.Errorf("put limits: %w", err)
+		return provider.Limits{}, fmt.Errorf("put limits: %w", err)
 	}
-	if u.AfterFetch != nil {
-		// Run synchronously inside the tick — auto-swap should fire
-		// before the next interval is scheduled so the next tick can
-		// see the new active account.
-		u.AfterFetch(ctx, acct.Label)
-	}
-	return nil
+	return limits, nil
 }
 
 // liveCredential returns the live credential for acct with a valid access
@@ -501,6 +544,11 @@ func (u *UsageScheduler) activePct(ctx context.Context) (float64, bool) {
 	if err != nil || !found {
 		return 0, false
 	}
+	return u.accountPct(ctx, acct)
+}
+
+// accountPct is acct's hotter stored utilization; (0, false) when none.
+func (u *UsageScheduler) accountPct(ctx context.Context, acct store.Account) (float64, bool) {
 	limits, err := u.Store.GetLimits(ctx, acct.ID)
 	if err != nil {
 		return 0, false

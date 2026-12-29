@@ -383,7 +383,7 @@ func (a *AutoSwapper) refreshStaleCandidates(ctx context.Context, activeID int64
 		}
 		// RefreshUsage (RefreshAccountUsage in production) parks the account
 		// on a 429 itself; recording it here too would count the strike twice.
-		if _, err := a.RefreshUsage(ctx, acct); err != nil {
+		if _, err := a.RefreshUsage(WithUsageTrigger(ctx, TriggerAutoSwap), acct); err != nil {
 			a.log().Warn("auto-swap refresh candidate failed", "account", acct.Label, "err", err)
 		}
 		done++

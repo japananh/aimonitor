@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"time"
 
 	"github.com/japananh/aimonitor/internal/provider"
 	"github.com/japananh/aimonitor/internal/provider/claude"
@@ -31,35 +30,33 @@ import (
 // account is cooling down after a 429, at a limit that has not reset, or was
 // fetched under minRefreshAge ago.
 func RefreshAccountUsage(ctx context.Context, st *store.Store, fetcher *claude.UsageFetcher, refresher *claude.TokenRefresher, acct store.Account) (provider.Limits, error) {
-	if skip := fetchGate(ctx, st, acct, time.Now(), minRefreshAge); skip != nil {
-		return provider.Limits{}, skip
-	}
-	cred, err := ensureFreshStash(ctx, refresher, acct)
-	if err != nil {
-		// Flag a dead refresh token so the popover can show "re-login".
-		markRelogin(ctx, st, acct, err)
-		return provider.Limits{}, err
-	}
-	defer cred.Zero()
+	return withUsageFlight(ctx, st, acct, minRefreshAge, func() (provider.Limits, error) {
+		cred, err := ensureFreshStash(ctx, refresher, acct)
+		if err != nil {
+			// Flag a dead refresh token so the popover can show "re-login".
+			markRelogin(ctx, st, acct, err)
+			return provider.Limits{}, err
+		}
+		defer cred.Zero()
 
-	limits, err := fetcher.FetchLimits(ctx, cred)
-	if err != nil {
-		// A usage-endpoint 401 means the server revoked the token even though it
-		// looked locally valid (so ensureFreshStash didn't refresh it). That's a
-		// re-login condition, not a transient error — flag it. markRelogin
-		// ignores non-relogin errors, so a network blip leaves the flag alone.
-		markRelogin(ctx, st, acct, err)
-		recordThrottle(ctx, st, acct, err)
-		return provider.Limits{}, err
-	}
-	limits.AccountID = acct.ID
-	noteAbsentFiveHour(acct.ID, acct.Label, limits)
-	if err := st.PutLimits(ctx, acct.ID, limits); err != nil {
-		return provider.Limits{}, fmt.Errorf("persist usage for %q: %w", acct.Label, err)
-	}
-	clearThrottle(ctx, st, acct)
-	markRelogin(ctx, st, acct, nil) // a successful refresh clears any stale flag
-	return limits, nil
+		limits, err := fetcher.FetchLimits(ctx, cred)
+		if err != nil {
+			// A usage-endpoint 401 means the server revoked the token even though it
+			// looked locally valid (so ensureFreshStash didn't refresh it). That's a
+			// re-login condition, not a transient error — flag it. markRelogin
+			// ignores non-relogin errors, so a network blip leaves the flag alone.
+			markRelogin(ctx, st, acct, err)
+			recordThrottle(ctx, st, acct, err)
+			return provider.Limits{}, err
+		}
+		limits.AccountID = acct.ID
+		if err := st.PutLimits(ctx, acct.ID, limits); err != nil {
+			return provider.Limits{}, fmt.Errorf("persist usage for %q: %w", acct.Label, err)
+		}
+		clearThrottle(ctx, st, acct)
+		markRelogin(ctx, st, acct, nil) // a successful refresh clears any stale flag
+		return limits, nil
+	})
 }
 
 // RefreshActiveUsage fetches and persists usage for the ACTIVE account
@@ -69,31 +66,29 @@ func RefreshAccountUsage(ctx context.Context, st *store.Store, fetcher *claude.U
 // byte-equal to the live slot, which only RefreshActive guarantees.
 // Gated like RefreshAccountUsage.
 func RefreshActiveUsage(ctx context.Context, st *store.Store, sw *Switcher, fetcher *claude.UsageFetcher, acct store.Account) (provider.Limits, error) {
-	if skip := fetchGate(ctx, st, acct, time.Now(), minRefreshAge); skip != nil {
-		return provider.Limits{}, skip
-	}
-	cred, err := sw.RefreshActive(ctx, acct, false)
-	if err != nil {
-		markRelogin(ctx, st, acct, err)
-		return provider.Limits{}, err
-	}
-	defer cred.Zero()
-	if len(cred.Bytes) == 0 {
-		return provider.Limits{}, fmt.Errorf("active account %q has no live credential", acct.Label)
-	}
-	limits, err := fetcher.FetchLimits(ctx, cred)
-	if err != nil {
-		recordThrottle(ctx, st, acct, err)
-		return provider.Limits{}, err
-	}
-	limits.AccountID = acct.ID
-	noteAbsentFiveHour(acct.ID, acct.Label, limits)
-	if err := st.PutLimits(ctx, acct.ID, limits); err != nil {
-		return provider.Limits{}, fmt.Errorf("persist usage for %q: %w", acct.Label, err)
-	}
-	clearThrottle(ctx, st, acct)
-	markRelogin(ctx, st, acct, nil)
-	return limits, nil
+	return withUsageFlight(ctx, st, acct, minRefreshAge, func() (provider.Limits, error) {
+		cred, err := sw.RefreshActive(ctx, acct, false)
+		if err != nil {
+			markRelogin(ctx, st, acct, err)
+			return provider.Limits{}, err
+		}
+		defer cred.Zero()
+		if len(cred.Bytes) == 0 {
+			return provider.Limits{}, fmt.Errorf("active account %q has no live credential", acct.Label)
+		}
+		limits, err := fetcher.FetchLimits(ctx, cred)
+		if err != nil {
+			recordThrottle(ctx, st, acct, err)
+			return provider.Limits{}, err
+		}
+		limits.AccountID = acct.ID
+		if err := st.PutLimits(ctx, acct.ID, limits); err != nil {
+			return provider.Limits{}, fmt.Errorf("persist usage for %q: %w", acct.Label, err)
+		}
+		clearThrottle(ctx, st, acct)
+		markRelogin(ctx, st, acct, nil)
+		return limits, nil
+	})
 }
 
 // ensureFreshStash returns acct's stashed credential with a non-expired
