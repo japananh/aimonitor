@@ -752,5 +752,10 @@ func notifyMacOS(title, body string) {
 	// quote-escape defensively so a label with a double quote can't
 	// break the script.
 	script := fmt.Sprintf("display notification %q with title %q", body, title)
-	_ = exec.Command("osascript", "-e", script).Run()
+	_ = runOsascript(script)
+}
+
+// runOsascript is a var so TestMain can stub it; every banner funnels here.
+var runOsascript = func(script string) error {
+	return exec.Command("osascript", "-e", script).Run()
 }
