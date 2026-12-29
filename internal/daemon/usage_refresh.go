@@ -50,6 +50,7 @@ func RefreshAccountUsage(ctx context.Context, st *store.Store, fetcher *claude.U
 			return provider.Limits{}, err
 		}
 		limits.AccountID = acct.ID
+		noteAbsentFiveHour(acct.ID, acct.Label, limits)
 		if err := st.PutLimits(ctx, acct.ID, limits); err != nil {
 			return provider.Limits{}, fmt.Errorf("persist usage for %q: %w", acct.Label, err)
 		}
@@ -82,6 +83,7 @@ func RefreshActiveUsage(ctx context.Context, st *store.Store, sw *Switcher, fetc
 			return provider.Limits{}, err
 		}
 		limits.AccountID = acct.ID
+		noteAbsentFiveHour(acct.ID, acct.Label, limits)
 		if err := st.PutLimits(ctx, acct.ID, limits); err != nil {
 			return provider.Limits{}, fmt.Errorf("persist usage for %q: %w", acct.Label, err)
 		}

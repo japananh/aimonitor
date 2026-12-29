@@ -6,6 +6,8 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -37,11 +39,16 @@ func newFlightEnv(t *testing.T) *flightEnv {
 	restore := claude.SetKeyringForTest(secret.NewMemoryKeyring())
 	t.Cleanup(restore)
 	t.Setenv("HOME", t.TempDir())
-	t.Setenv("AIMONITOR_USAGE_LOCK_DIR", t.TempDir())
 	t.Cleanup(func() { usageClock = time.Now })
 
 	ctx := context.Background()
-	st := openStore(t)
+	// A file store: the usage lock lives beside the database, and an in-memory
+	// store has none.
+	st, err := store.Open(filepath.Join(t.TempDir(), "aimonitor.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
 	acct, err := st.CreateAccount(ctx, store.Account{Label: "fake-label", KeyringRef: "ref-flight"})
 	if err != nil {
 		t.Fatalf("seed account: %v", err)
@@ -79,16 +86,7 @@ func (e *flightEnv) refresh(ctx context.Context) (provider.Limits, error) {
 func TestUsageFlight_ConcurrentRefreshesCoalesce(t *testing.T) {
 	env := newFlightEnv(t)
 	const callers = 5
-	var wg sync.WaitGroup
-	errs := make([]error, callers)
-	for i := range callers {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			_, errs[i] = env.refresh(context.Background())
-		}()
-	}
-	wg.Wait()
+	errs := env.refreshConcurrently(context.Background(), callers)
 
 	if got := env.calls.Load(); got != 1 {
 		t.Fatalf("HTTP calls = %d, want 1", got)
@@ -110,19 +108,46 @@ func TestUsageFlight_ConcurrentRefreshesCoalesce(t *testing.T) {
 	}
 }
 
-// Spamming the manual refresh inside the freshness window costs one call.
+// refreshConcurrently runs n refreshes at once and returns their errors.
+func (e *flightEnv) refreshConcurrently(ctx context.Context, n int) []error {
+	errs := make([]error, n)
+	var wg sync.WaitGroup
+	for i := range n {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, errs[i] = e.refresh(ctx)
+		}()
+	}
+	wg.Wait()
+	return errs
+}
+
+// Spamming the manual refresh costs one call. The clicks must overlap: the
+// freshness gate alone already stops back-to-back ones, but overlapping
+// callers all read the gate before the first one has stored its snapshot.
+// Only the lock, with the gate re-checked under it, holds them back.
 func TestUsageFlight_SpamRefreshMakesOneCall(t *testing.T) {
 	env := newFlightEnv(t)
-	for range 10 {
-		_, _ = env.refresh(context.Background())
+	var wg sync.WaitGroup
+	for range 4 { // four "windows", three clicks each
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 3 {
+				_, _ = env.refresh(context.Background())
+			}
+		}()
 	}
+	wg.Wait()
 	if got := env.calls.Load(); got != 1 {
 		t.Fatalf("HTTP calls = %d, want 1", got)
 	}
 }
 
 // A 429 with Retry-After blocks every later call until the cooldown expires,
-// then the account is fetched again.
+// then the account is fetched again. Callers that overlap the 429 wait behind
+// it and see the cooldown it set: one request, one strike.
 func TestUsageFlight_RetryAfterBlocksUntilExpiry(t *testing.T) {
 	env := newFlightEnv(t)
 	env.status.Store(http.StatusTooManyRequests)
@@ -130,9 +155,32 @@ func TestUsageFlight_RetryAfterBlocksUntilExpiry(t *testing.T) {
 	start := time.Now()
 	usageClock = func() time.Time { return start }
 
-	if _, err := env.refresh(context.Background()); !claude.IsThrottledError(err) {
-		t.Fatalf("first refresh err = %v, want a 429", err)
+	var throttled, cooling int
+	for _, err := range env.refreshConcurrently(context.Background(), 5) {
+		var skip *RefreshSkippedError
+		switch {
+		case claude.IsThrottledError(err):
+			throttled++
+		case errors.As(err, &skip) && skip.Reason == SkipRateLimited:
+			cooling++
+		default:
+			t.Errorf("unexpected error: %v", err)
+		}
 	}
+	if throttled != 1 || cooling != 4 {
+		t.Fatalf("429s=%d rate-limited skips=%d, want 1 and 4", throttled, cooling)
+	}
+	if got := env.calls.Load(); got != 1 {
+		t.Fatalf("HTTP calls for overlapping callers = %d, want 1", got)
+	}
+	cur, err := env.st.GetAccountByID(context.Background(), env.acct.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cur.ThrottleStrikes != 1 {
+		t.Fatalf("throttle strikes = %d, want 1", cur.ThrottleStrikes)
+	}
+
 	usageClock = func() time.Time { return start.Add(90 * time.Second) }
 	var skip *RefreshSkippedError
 	if _, err := env.refresh(context.Background()); !errors.As(err, &skip) || skip.Reason != SkipRateLimited {
@@ -239,7 +287,11 @@ func TestUsageFlight_LogsEveryAttempt(t *testing.T) {
 // HTTP call; an unusable lock directory must not stop fetching.
 func TestUsageFlight_LockHeldAndLockUnavailable(t *testing.T) {
 	env := newFlightEnv(t)
-	held, err := filelock.Acquire(usageLockPath(env.acct.ID))
+	lockPath, ok := usageLockPath(env.st, env.acct.ID)
+	if !ok {
+		t.Fatal("a file store must have a usage lock path")
+	}
+	held, err := filelock.Acquire(lockPath)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -255,11 +307,277 @@ func TestUsageFlight_LockHeldAndLockUnavailable(t *testing.T) {
 	}
 	_ = held.Release()
 
-	t.Setenv("AIMONITOR_USAGE_LOCK_DIR", "/nonexistent/dir/for/locks")
+	// A directory where the lock file should be: opening it fails with
+	// something other than "held".
+	if err := os.Remove(lockPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(lockPath, 0o700); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := env.refresh(context.Background()); err != nil {
 		t.Fatalf("refresh with unusable lock dir: %v", err)
 	}
 	if got := env.calls.Load(); got != 1 {
 		t.Fatalf("HTTP calls = %d, want 1", got)
+	}
+}
+
+// syncBuf is a log sink safe for the scheduler goroutine and the test to share.
+type syncBuf struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (s *syncBuf) Write(p []byte) (int, error) { s.mu.Lock(); defer s.mu.Unlock(); return s.b.Write(p) }
+func (s *syncBuf) String() string              { s.mu.Lock(); defer s.mu.Unlock(); return s.b.String() }
+
+func (e *flightEnv) scheduler() *UsageScheduler {
+	fp := &fakeProvider{}
+	fp.active = provider.Credential{Bytes: append([]byte(nil), goodCred...)}
+	u := &UsageScheduler{
+		Store:         e.st,
+		Provider:      fp,
+		Fetcher:       e.fetcher,
+		ResolveActive: func(context.Context) (store.Account, bool, error) { return e.acct, true, nil },
+	}
+	u.defaults()
+	return u
+}
+
+func (e *flightEnv) putSnapshot(t *testing.T, at time.Time) {
+	t.Helper()
+	if err := e.st.PutLimits(context.Background(), e.acct.ID, provider.Limits{Source: "oauth", FetchedAt: at}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// The lock file sits beside the database, one per account, so uninstall finds
+// it with the app's other files; an in-memory store has none.
+func TestUsageLockPath_BesideDatabase(t *testing.T) {
+	env := newFlightEnv(t)
+	path, ok := usageLockPath(env.st, 7)
+	if !ok || path != filepath.Join(filepath.Dir(env.st.Path), "usage-7.lock") {
+		t.Fatalf("usageLockPath = %q, %v", path, ok)
+	}
+	if got := UsageLockPaths(env.st.Path); len(got) != 0 {
+		t.Fatalf("lock files before any fetch = %v", got)
+	}
+	if _, err := env.refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	want, _ := usageLockPath(env.st, env.acct.ID)
+	if got := UsageLockPaths(env.st.Path); len(got) != 1 || got[0] != want {
+		t.Fatalf("UsageLockPaths = %v, want [%s]", got, want)
+	}
+	if _, ok := usageLockPath(openStore(t), 1); ok {
+		t.Fatal("an in-memory store must not get a lock path")
+	}
+}
+
+// The attempt line never carries the account label or email, even when the
+// error text wraps them.
+func TestUsageFlight_ErrorLineRedactsIdentity(t *testing.T) {
+	buf := &syncBuf{}
+	SetLogWriter(buf)
+	t.Cleanup(func() { SetLogWriter(nil) })
+	env := newFlightEnv(t)
+	ctx := WithUsageTrigger(context.Background(), TriggerPopover)
+
+	// No stash for this account, so the fetch fails with an error that quotes
+	// the label.
+	acct, err := env.st.CreateAccount(ctx, store.Account{Label: "jane.doe@example.com", Email: "jane.doe@example.com", KeyringRef: "ref-missing"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := RefreshAccountUsage(ctx, env.st, env.fetcher, &claude.TokenRefresher{}, acct); err == nil {
+		t.Fatal("refresh without a stash must fail")
+	} else if !strings.Contains(err.Error(), "jane.doe@example.com") {
+		t.Fatalf("test premise: error should quote the label, got %v", err)
+	}
+
+	var line string
+	for _, l := range strings.Split(buf.String(), "\n") {
+		if strings.Contains(l, "usage fetch") && strings.Contains(l, "outcome=error") {
+			line = l
+		}
+	}
+	if line == "" {
+		t.Fatalf("no error attempt line in log:\n%s", buf.String())
+	}
+	if strings.Contains(line, "jane.doe") || strings.Contains(line, "example.com") {
+		t.Errorf("attempt line leaks the identity: %s", line)
+	}
+	if !strings.Contains(line, "trigger=popover") || !strings.Contains(line, "account_id=") {
+		t.Errorf("attempt line lost its fields: %s", line)
+	}
+}
+
+// An email that is not the account's own (an upstream message) is masked too.
+func TestRedactIdentity(t *testing.T) {
+	acct := store.Account{Label: "work", Email: "me@example.com"}
+	got := redactIdentity(acct, `read stash for "work": denied for other@example.org; me@example.com`)
+	for _, leak := range []string{"work", "other@", "example.org", "me@example.com"} {
+		if strings.Contains(got, leak) {
+			t.Errorf("redacted text still has %q: %s", leak, got)
+		}
+	}
+}
+
+// Cancelling while queued behind another fetch returns promptly with the
+// context error and makes no request.
+func TestUsageFlight_CancelWhileWaitingForLock(t *testing.T) {
+	buf := &syncBuf{}
+	SetLogWriter(buf)
+	t.Cleanup(func() { SetLogWriter(nil) })
+	env := newFlightEnv(t)
+	lockPath, _ := usageLockPath(env.st, env.acct.ID)
+	held, err := filelock.Acquire(lockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = held.Release() })
+	old := usageFlightWait
+	usageFlightWait = time.Minute // would hang the test if cancel were ignored
+	t.Cleanup(func() { usageFlightWait = old })
+
+	ctx, cancel := context.WithCancel(context.Background())
+	time.AfterFunc(150*time.Millisecond, cancel)
+	start := time.Now()
+	_, err = env.refresh(ctx)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, want context.Canceled", err)
+	}
+	if d := time.Since(start); d > 5*time.Second {
+		t.Fatalf("cancel took %v to take effect", d)
+	}
+	if got := env.calls.Load(); got != 0 {
+		t.Fatalf("HTTP calls = %d, want 0", got)
+	}
+	if !strings.Contains(buf.String(), "outcome=error") {
+		t.Errorf("cancelled wait left no attempt line:\n%s", buf.String())
+	}
+	// The lock is still held by the other holder, not leaked or stolen.
+	if _, err := filelock.TryAcquire(lockPath); !errors.Is(err, filelock.ErrLocked) {
+		t.Fatalf("lock after cancel: %v, want still held", err)
+	}
+}
+
+// A snapshot stamped in the future (clock stepped back) counts as stale, so
+// timer ticks fetch and repair it instead of waiting for the clock.
+func TestFetchGate_FutureSnapshotIsStale(t *testing.T) {
+	env := newFlightEnv(t)
+	ctx := context.Background()
+	env.putSnapshot(t, time.Now().Add(3*time.Hour))
+	if skip := fetchGate(ctx, env.st, env.acct, time.Now(), 270*time.Second); skip != nil {
+		t.Fatalf("gate withheld a future-stamped snapshot: %+v", skip)
+	}
+	u := env.scheduler()
+	if err := u.tick(ctx, timerFloorAge, TriggerTimer); err != nil {
+		t.Fatalf("tick: %v", err)
+	}
+	if got := env.calls.Load(); got != 1 {
+		t.Fatalf("HTTP calls = %d, want 1", got)
+	}
+}
+
+// A timer tick skipped as fresh still lets auto-swap and the notifier look at
+// the snapshot another process stored.
+func TestUsageScheduler_FreshSkipRunsAfterFetch(t *testing.T) {
+	env := newFlightEnv(t)
+	u := env.scheduler()
+	var afterFetch atomic.Int32
+	u.AfterFetch = func(context.Context, string) { afterFetch.Add(1) }
+	env.putSnapshot(t, time.Now().Add(-10*time.Second))
+
+	var skip *RefreshSkippedError
+	if err := u.tick(context.Background(), timerFloorAge, TriggerTimer); !errors.As(err, &skip) || skip.Reason != SkipFresh {
+		t.Fatalf("tick: err = %v, want fresh skip", err)
+	}
+	if got := afterFetch.Load(); got != 1 {
+		t.Fatalf("AfterFetch calls = %d, want 1", got)
+	}
+	if got := env.calls.Load(); got != 0 {
+		t.Fatalf("HTTP calls = %d, want 0", got)
+	}
+}
+
+// Run, after a fresh skip, wakes when the snapshot comes of age instead of
+// sleeping a whole interval, and runs AfterFetch at the skip.
+func TestUsageScheduler_RunWakesAfterFreshSkip(t *testing.T) {
+	buf := &syncBuf{}
+	SetLogWriter(buf)
+	t.Cleanup(func() { SetLogWriter(nil) })
+	env := newFlightEnv(t)
+	u := env.scheduler()
+	u.Baseline = 2 * time.Second // first tick at 2s; timer floor 1.9s
+	u.SpeedupInterval = time.Second
+	u.Jitter = 100 * time.Millisecond
+	u.minInterval = time.Millisecond
+	var afterFetch atomic.Int32
+	u.AfterFetch = func(context.Context, string) { afterFetch.Add(1) }
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	start := time.Now()
+	go func() { _ = u.Run(ctx); close(done) }()
+	defer func() { cancel(); <-done }()
+
+	// A foreign refresh at 0.5s: 1.5s old at the first tick, 0.4s short of the floor.
+	time.Sleep(500 * time.Millisecond)
+	env.putSnapshot(t, time.Now())
+
+	time.Sleep(time.Until(start.Add(2200 * time.Millisecond)))
+	if !strings.Contains(buf.String(), "outcome=skip-fresh") {
+		t.Fatalf("first tick did not skip as fresh:\n%s", buf.String())
+	}
+	if afterFetch.Load() != 1 || env.calls.Load() != 0 {
+		t.Fatalf("after the skip: AfterFetch=%d calls=%d, want 1 and 0", afterFetch.Load(), env.calls.Load())
+	}
+	// A whole interval would put the next tick at about 4s; the wake is at about 2.5s.
+	time.Sleep(time.Until(start.Add(3300 * time.Millisecond)))
+	if got := env.calls.Load(); got != 1 {
+		t.Fatalf("HTTP calls at 3.3s = %d, want 1 (woke when the snapshot came of age)", got)
+	}
+}
+
+// A lock timeout made no request: Run retries soon and leaves the API backoff
+// alone, instead of logging an API error and doubling it.
+func TestUsageScheduler_RunLockTimeoutKeepsBackoff(t *testing.T) {
+	buf := &syncBuf{}
+	SetLogWriter(buf)
+	t.Cleanup(func() { SetLogWriter(nil) })
+	env := newFlightEnv(t)
+	lockPath, _ := usageLockPath(env.st, env.acct.ID)
+	held, err := filelock.Acquire(lockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = held.Release() })
+	old := usageFlightWait
+	usageFlightWait = 50 * time.Millisecond
+	t.Cleanup(func() { usageFlightWait = old })
+
+	u := env.scheduler()
+	u.Baseline = 200 * time.Millisecond
+	u.Jitter = 10 * time.Millisecond
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { _ = u.Run(ctx); close(done) }()
+	defer func() { cancel(); <-done }()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for !strings.Contains(buf.String(), "still in progress elsewhere") && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	out := buf.String()
+	if !strings.Contains(out, "retry_in=30s") {
+		t.Fatalf("no lock-timeout retry line:\n%s", out)
+	}
+	if strings.Contains(out, "usage fetch error") {
+		t.Errorf("a lock timeout was handled as an API error:\n%s", out)
+	}
+	if got := env.calls.Load(); got != 0 {
+		t.Fatalf("HTTP calls = %d, want 0", got)
 	}
 }

@@ -326,6 +326,11 @@ func (u *UsageScheduler) Run(ctx context.Context) error {
 					pct, ok := u.activePct(ctx)
 					next = u.successInterval(pct, ok, u.swapPending(), u.swapStuck())
 				}
+			case errors.Is(err, errUsageLockTimeout):
+				// Another process held the account's fetch for the whole wait; no
+				// request was made here, so the API backoff stays as it was.
+				next = keychainRetryInterval
+				logger.Warn("usage fetch still in progress elsewhere", "retry_in", next)
 			case errors.Is(err, secret.ErrUnavailable):
 				// The keychain could not be read, so no request was made: retry
 				// soon and leave the API backoff alone. Escalating it would turn a
@@ -416,9 +421,10 @@ func (u *UsageScheduler) tick(ctx context.Context, minAge time.Duration, trigger
 	var skip *RefreshSkippedError
 	switch {
 	case errors.As(err, &skip):
-		if skip.Reason == SkipAtLimit && u.AfterFetch != nil {
-			// The active account can't recover before its reset, but another
-			// one might (its own window resets); let auto-swap look.
+		if (skip.Reason == SkipAtLimit || skip.Reason == SkipFresh) && u.AfterFetch != nil {
+			// At limit: the active account can't recover before its reset, but
+			// another one might; let auto-swap look. Fresh: another process just
+			// stored a snapshot this scheduler never saw; act on it now.
 			u.AfterFetch(ctx, acct.Label)
 		}
 		return skip
@@ -482,6 +488,7 @@ func (u *UsageScheduler) fetchActive(ctx context.Context, acct store.Account) (p
 	clearThrottle(ctx, u.Store, acct)
 	markRelogin(ctx, u.Store, acct, nil) // a healthy fetch clears any re-login flag
 	limits.AccountID = acct.ID
+	noteAbsentFiveHour(acct.ID, acct.Label, limits)
 	if err := u.Store.PutLimits(ctx, acct.ID, limits); err != nil {
 		return provider.Limits{}, fmt.Errorf("put limits: %w", err)
 	}

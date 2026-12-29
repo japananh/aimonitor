@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -15,6 +16,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/japananh/aimonitor/internal/config"
+	"github.com/japananh/aimonitor/internal/daemon"
 	"github.com/japananh/aimonitor/internal/install"
 	"github.com/japananh/aimonitor/internal/provider/claude"
 	"github.com/japananh/aimonitor/internal/store"
@@ -117,6 +119,7 @@ func runUninstall(cmd *cobra.Command, purge, yes bool) error {
 	} else {
 		fmt.Fprintln(out, "no database to remove")
 	}
+	removeUsageLocks(dbPath, errOut)
 
 	// Step 4: drop the config YAML. Leave the parent directory alone
 	// (other tools may share $XDG_CONFIG_HOME/aimonitor in the future).
@@ -143,6 +146,16 @@ func runUninstall(cmd *cobra.Command, purge, yes bool) error {
 
 	fmt.Fprintln(out, "Done. Claude Code-credentials keyring slot left untouched.")
 	return nil
+}
+
+// removeUsageLocks deletes the per-account usage fetch locks that sit beside
+// the database. The data dir itself is left alone, like the config dir.
+func removeUsageLocks(dbPath string, errOut io.Writer) {
+	for _, p := range daemon.UsageLockPaths(dbPath) {
+		if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
+			fmt.Fprintf(errOut, "warning: remove %s: %v\n", p, err)
+		}
+	}
 }
 
 // purgeExtraPaths lists the stray files/dirs aimonitor creates outside

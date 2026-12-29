@@ -4,8 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
+	"regexp"
+	"strings"
 	"time"
 
 	"github.com/japananh/aimonitor/internal/provider"
@@ -52,24 +53,30 @@ var errUsageLockTimeout = errors.New("usage fetch still in progress elsewhere")
 // errNoLiveCredential marks a flight that found nothing to fetch with.
 var errNoLiveCredential = errors.New("no live credential")
 
-// usageLockPath is the per-account advisory lock shared by the daemon and every
-// CLI process. AIMONITOR_USAGE_LOCK_DIR relocates it (tests).
-func usageLockPath(accountID int64) string {
-	dir := os.Getenv("AIMONITOR_USAGE_LOCK_DIR")
-	if dir == "" {
-		home, err := os.UserHomeDir()
-		if err != nil {
-			home = os.TempDir()
-		}
-		dir = home
+const usageLockPrefix, usageLockSuffix = "usage-", ".lock"
+
+// usageLockPath is the per-account advisory lock shared by the daemon and
+// every CLI process. It sits beside the database, so the processes that share
+// the data also share the lock, and uninstall finds it with the rest of the
+// app's files. ok is false for an in-memory store: it is private to this
+// process, so there is nothing to serialize against.
+func usageLockPath(st *store.Store, accountID int64) (path string, ok bool) {
+	if st == nil || st.Path == "" || st.Path == ":memory:" {
+		return "", false
 	}
-	return filepath.Join(dir, fmt.Sprintf(".aimonitor-usage-%d.lock", accountID))
+	return filepath.Join(filepath.Dir(st.Path), fmt.Sprintf("%s%d%s", usageLockPrefix, accountID, usageLockSuffix)), true
+}
+
+// UsageLockPaths lists the usage lock files beside the database at dbPath,
+// for uninstall.
+func UsageLockPaths(dbPath string) []string {
+	paths, _ := filepath.Glob(filepath.Join(filepath.Dir(dbPath), usageLockPrefix+"*"+usageLockSuffix))
+	return paths
 }
 
 // acquireUsageLock waits for acct's usage lock until ctx ends or
 // usageFlightWait passes.
-func acquireUsageLock(ctx context.Context, accountID int64) (*filelock.FileLock, error) {
-	path := usageLockPath(accountID)
+func acquireUsageLock(ctx context.Context, path string, accountID int64) (*filelock.FileLock, error) {
 	deadline := time.Now().Add(usageFlightWait)
 	for {
 		l, err := filelock.TryAcquire(path)
@@ -100,12 +107,16 @@ func acquireUsageLock(ctx context.Context, accountID int64) (*filelock.FileLock,
 // Callers must not hold the switch lock: it is taken after this one.
 func withUsageFlight(ctx context.Context, st *store.Store, acct store.Account, minAge time.Duration, fn func() (provider.Limits, error)) (provider.Limits, error) {
 	trigger := usageTrigger(ctx)
-	lock, err := acquireUsageLock(ctx, acct.ID)
+	var lock *filelock.FileLock
+	var err error
+	if path, ok := usageLockPath(st, acct.ID); ok {
+		lock, err = acquireUsageLock(ctx, path, acct.ID)
+	}
 	switch {
 	case err == nil:
-		defer func() { _ = lock.Release() }()
+		defer func() { _ = lock.Release() }() // nil-safe: no lock for an in-memory store
 	case errors.Is(err, errUsageLockTimeout) || ctx.Err() != nil:
-		logUsageAttempt(acct.ID, trigger, "error", err)
+		logUsageAttempt(acct, trigger, "error", err)
 		return provider.Limits{}, err
 	default:
 		// An unusable lock file must not stop usage fetching; only a held lock waits.
@@ -113,19 +124,19 @@ func withUsageFlight(ctx context.Context, st *store.Store, acct store.Account, m
 	}
 
 	if skip := fetchGate(ctx, st, acct, usageClock(), minAge); skip != nil {
-		logUsageAttempt(acct.ID, trigger, skipOutcome(skip), skip)
+		logUsageAttempt(acct, trigger, skipOutcome(skip), skip)
 		return provider.Limits{}, skip
 	}
 	lim, err := fn()
 	switch {
 	case err == nil:
-		logUsageAttempt(acct.ID, trigger, "ok", nil)
+		logUsageAttempt(acct, trigger, "ok", nil)
 	case errors.Is(err, errNoLiveCredential):
-		logUsageAttempt(acct.ID, trigger, "skip-no-credential", nil)
+		logUsageAttempt(acct, trigger, "skip-no-credential", nil)
 	case claude.IsThrottledError(err):
-		logUsageAttempt(acct.ID, trigger, "429", err)
+		logUsageAttempt(acct, trigger, "429", err)
 	default:
-		logUsageAttempt(acct.ID, trigger, "error", err)
+		logUsageAttempt(acct, trigger, "error", err)
 	}
 	return lim, err
 }
@@ -137,10 +148,24 @@ func skipOutcome(skip *RefreshSkippedError) string {
 	return "skip-gate"
 }
 
+var emailRe = regexp.MustCompile(`[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}`)
+
+// redactIdentity masks the account's label and email, and anything shaped like
+// an email, in an error text: the error strings wrap the label.
+func redactIdentity(acct store.Account, msg string) string {
+	for _, id := range []string{acct.Label, acct.Email} {
+		if id != "" {
+			msg = strings.ReplaceAll(msg, id, "<account>")
+		}
+	}
+	return emailRe.ReplaceAllString(msg, "<email>")
+}
+
 // logUsageAttempt writes the per-attempt line. Account ids only, never labels
-// or emails; err is logged for errors and 429s (it carries Retry-After).
-func logUsageAttempt(accountID int64, trigger, outcome string, err error) {
-	args := []any{"account_id", accountID, "trigger", trigger, "outcome", outcome}
+// or emails (redacted out of err); err is logged for errors and 429s (it
+// carries Retry-After).
+func logUsageAttempt(acct store.Account, trigger, outcome string, err error) {
+	args := []any{"account_id", acct.ID, "trigger", trigger, "outcome", outcome}
 	var skip *RefreshSkippedError
 	switch {
 	case errors.As(err, &skip):
@@ -148,7 +173,7 @@ func logUsageAttempt(accountID int64, trigger, outcome string, err error) {
 	case claude.IsThrottledError(err):
 		args = append(args, "retry_after", retryAfterLog(err))
 	case err != nil:
-		args = append(args, "err", err)
+		args = append(args, "err", redactIdentity(acct, err.Error()))
 	}
 	logger.Info("usage fetch", args...)
 }

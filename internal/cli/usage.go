@@ -50,10 +50,11 @@ last stored numbers are shown instead. Only the rate-limited case fails a
 single-label refresh.`,
 		Args: cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			// Log fetch attempts to the daemon's log file (not the terminal) so
-			// manual and popover refreshes show up beside the scheduler's.
-			if w := daemonLogWriter(); w != nil {
+			// Log fetch attempts to the daemon's log file so manual and popover
+			// refreshes show up beside the scheduler's.
+			if w := cliLogWriter(); w != nil {
 				daemon.SetLogWriter(w)
+				defer daemon.SetLogWriter(nil)
 			}
 			return withRuntime(cmd.Context(), func(ctx context.Context, s *store.Store, p provider.Provider) error {
 				if len(args) == 1 {
