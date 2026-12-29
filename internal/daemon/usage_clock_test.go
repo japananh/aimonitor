@@ -113,3 +113,29 @@ func (t *fakeTimer) Reset(d time.Duration) bool {
 	}
 	return was
 }
+
+// The wall-clock adapter passes its durations through. A timer never fires
+// early, so the lower bound cannot flake.
+func TestRealClock_TimerWaitsItsDuration(t *testing.T) {
+	const d = 50 * time.Millisecond
+	wait := func(timer schedTimer, start time.Time, op string) {
+		t.Helper()
+		select {
+		case <-timer.C():
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%s(%v): timer did not fire", op, d)
+		}
+		if got := time.Since(start); got < d {
+			t.Fatalf("%s(%v): timer fired after %v", op, d, got)
+		}
+	}
+
+	start := time.Now()
+	timer := realClock{}.NewTimer(d)
+	defer timer.Stop()
+	wait(timer, start, "NewTimer")
+
+	start = time.Now()
+	timer.Reset(d)
+	wait(timer, start, "Reset")
+}

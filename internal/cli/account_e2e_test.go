@@ -348,6 +348,9 @@ func TestRemove_DeletesOnlyThatAccountsUsageLock(t *testing.T) {
 	}
 
 	// No lock file at all: still succeeds.
+	if err := os.Remove(keptLock); err != nil {
+		t.Fatal(err)
+	}
 	if out, err := runCLI(t, "", "remove", "kept", "--yes"); err != nil || strings.Contains(out, "warning") {
 		t.Fatalf("remove without a lock file: %v (output: %q)", err, out)
 	}

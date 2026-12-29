@@ -602,6 +602,7 @@ func TestUsageScheduler_RunLockTimeoutKeepsBackoff(t *testing.T) {
 	u.clock = clk
 	u.Baseline = 200 * time.Millisecond
 	u.Jitter = 10 * time.Millisecond
+	u.minInterval = time.Millisecond // keep the 1s clamp from hiding the backoff
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() { _ = u.Run(ctx); close(done) }()
@@ -619,5 +620,22 @@ func TestUsageScheduler_RunLockTimeoutKeepsBackoff(t *testing.T) {
 	}
 	if got := env.calls.Load(); got != 0 {
 		t.Fatalf("HTTP calls = %d, want 0", got)
+	}
+	if rem := clk.remaining(); (rem - keychainRetryInterval).Abs() > u.Jitter {
+		t.Fatalf("next wake is %v out, want %v", rem, keychainRetryInterval)
+	}
+
+	// The kept backoff only shows on the next API error: one doubling of Baseline.
+	if err := held.Release(); err != nil {
+		t.Fatal(err)
+	}
+	env.status.Store(http.StatusInternalServerError)
+	clk.Advance(clk.remaining())
+	clk.waitArmed(t)
+	if got := env.calls.Load(); got != 1 {
+		t.Fatalf("HTTP calls after the retry = %d, want 1", got)
+	}
+	if rem := clk.remaining(); (rem - 2*u.Baseline).Abs() > u.Jitter {
+		t.Fatalf("backoff after the next API error is %v, want %v", rem, 2*u.Baseline)
 	}
 }
