@@ -71,6 +71,10 @@ jq -n --arg id "id[\$(touch $t/pwned)]" '{jobs: [{id: $id, name: "x", conclusion
 out=$(rerun 1)
 expect "non-numeric id is skipped" "skipping malformed job record" "$out"
 expect "non-numeric id runs nothing" "absent" "$([[ -e $t/pwned ]] && echo created || echo absent)"
+jobs "$(job 1 failure null | sed 's/"id":1/"id":"a"/')" "$(job 2 cancelled null | sed 's/"id":2/"id":"b"/')"
+out=$(rerun 1)
+expect "all records invalid" "no valid failed job: not rerunning" "$out"
+expect "all records invalid: no rerun" "absent" "$([[ $out == *RERUN* ]] && echo rerun || echo absent)"
 
 # --- ci-changes.sh: a merge commit shaped like a pull request checkout.
 repo=$t/repo

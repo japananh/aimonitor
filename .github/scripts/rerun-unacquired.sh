@@ -21,6 +21,7 @@ if [[ -z $jobs ]]; then
 fi
 
 # @tsv escapes tabs and newlines, so a job name cannot add a record or a field.
+unacquired=0
 while IFS=$'\t' read -r id steps name; do
     # Bash arithmetic runs commands found in its operands.
     if [[ ! $id =~ ^[0-9]+$ || ! $steps =~ ^[0-9]+$ ]]; then
@@ -38,6 +39,12 @@ while IFS=$'\t' read -r id steps name; do
         exit 0
     fi
     echo "$name never got a runner"
+    unacquired=$((unacquired + 1))
 done <<<"$jobs"
+
+if ((unacquired == 0)); then
+    echo "no valid failed job: not rerunning"
+    exit 0
+fi
 
 gh run rerun "$run_id" --failed --repo "$repo"
