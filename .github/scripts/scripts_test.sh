@@ -61,6 +61,17 @@ expect "cancelled by concurrency" "failed for another reason" "$(rerun 1)"
 jobs "$(job 4 success "$ran")"
 expect "nothing failed" "no failed job" "$(rerun 1)"
 
+# A job name comes from the PR, so it must never reach bash arithmetic.
+evil=$'build\n1 id[$(touch${IFS}'$t$'/pwned)] y\t$(touch${IFS}'$t'/pwned)'
+jq -n --arg n "$evil" '{jobs: [{id: 1, name: $n, conclusion: "failure", steps: []}]}' >"$t/jobs.json"
+out=$(rerun 1)
+expect "malicious job name is one record" "RERUN" "$out"
+expect "malicious job name runs nothing" "absent" "$([[ -e $t/pwned ]] && echo created || echo absent)"
+jq -n --arg id "id[\$(touch $t/pwned)]" '{jobs: [{id: $id, name: "x", conclusion: "failure", steps: []}]}' >"$t/jobs.json"
+out=$(rerun 1)
+expect "non-numeric id is skipped" "skipping malformed job record" "$out"
+expect "non-numeric id runs nothing" "absent" "$([[ -e $t/pwned ]] && echo created || echo absent)"
+
 # --- ci-changes.sh: a merge commit shaped like a pull request checkout.
 repo=$t/repo
 git init -q -b main "$repo"

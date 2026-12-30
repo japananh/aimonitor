@@ -14,13 +14,19 @@ if ((attempt >= max_attempts)); then
 fi
 
 jobs=$(gh api --paginate "repos/$repo/actions/runs/$run_id/attempts/$attempt/jobs" \
-    --jq '.jobs[] | select(.conclusion != "success" and .conclusion != "skipped") | "\(.id) \(.steps | length) \(.name)"')
+    --jq '.jobs[] | select(.conclusion != "success" and .conclusion != "skipped") | [.id, (.steps | length), .name] | @tsv')
 if [[ -z $jobs ]]; then
     echo "no failed job: not rerunning"
     exit 0
 fi
 
-while read -r id steps name; do
+# @tsv escapes tabs and newlines, so a job name cannot add a record or a field.
+while IFS=$'\t' read -r id steps name; do
+    # Bash arithmetic runs commands found in its operands.
+    if [[ ! $id =~ ^[0-9]+$ || ! $steps =~ ^[0-9]+$ ]]; then
+        echo "skipping malformed job record"
+        continue
+    fi
     # A job that ran a step failed for its own reason, whatever its annotations say.
     if ((steps > 0)); then
         echo "$name ran and failed: not rerunning"
