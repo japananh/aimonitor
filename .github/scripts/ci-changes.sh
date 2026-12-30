@@ -12,7 +12,8 @@ if [[ $1 == pull_request ]]; then
     files=$(git -c core.quotePath=false diff --name-only --no-renames HEAD^1 HEAD)
     if [[ -n $files ]]; then
         grep -qE '^(ui/macos/|scripts/bundle-app\.sh$|\.github/workflows/ci\.yml$|\.github/scripts/ci-changes\.sh$)' <<<"$files" || swift=false
-        grep -qvE '^docs/|\.md$' <<<"$files" || go_macos=false
+        # Go tests read testdata, so a .md there is not docs.
+        grep -qE '(^|/)testdata/' <<<"$files" || grep -qvE '^docs/|\.md$' <<<"$files" || go_macos=false
     fi
 fi
 echo "swift=$swift"

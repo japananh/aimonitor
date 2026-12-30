@@ -96,6 +96,7 @@ changes() { # <event> <path...>: "swift=.. go_macos=.." for a PR touching those 
 expect "docs only" "swift=false go_macos=false" "$(changes pull_request docs/a.md README.md docs/p.png)"
 expect "go only" "swift=false go_macos=true" "$(changes pull_request internal/a.go)"
 expect "go and docs" "swift=false go_macos=true" "$(changes pull_request internal/a.go docs/a.md)"
+expect "go testdata is not docs" "go_macos=true" "$(changes pull_request internal/x/testdata/golden.md)"
 expect "swift source" "swift=true go_macos=true" "$(changes pull_request ui/macos/A.swift)"
 expect "bundle script" "swift=true go_macos=true" "$(changes pull_request scripts/bundle-app.sh)"
 expect "ci.yml" "swift=true go_macos=true" "$(changes pull_request .github/workflows/ci.yml)"
