@@ -55,6 +55,9 @@ jobs "$(job 1 failure "$ran")"
 expect "a step ran despite the message" "ran and failed: not rerunning" "$(rerun 1)"
 jobs "$(job 3 cancelled '[]')"
 expect "cancelled for another reason" "failed for another reason" "$(rerun 1)"
+note 6 'Canceling since a higher priority waiting request for ci-1 exists'
+jobs "$(job 6 cancelled '[]')"
+expect "cancelled by concurrency" "failed for another reason" "$(rerun 1)"
 jobs "$(job 4 success "$ran")"
 expect "nothing failed" "no failed job" "$(rerun 1)"
 
